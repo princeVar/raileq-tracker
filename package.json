@@ -1,0 +1,11 @@
+{
+  "name": "raileq-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Private offline-first Emergency Quota (EQ) tracker and goodwill directory PWA for IRTS officers.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node tests/run-tests.mjs"
+  }
+}

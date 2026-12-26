@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0F2537" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="RailEQ" />
+  <title>RailEQ — Personal EQ & Goodwill Ledger</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <!-- PIN Lock Overlay -->
+  <div id="pinOverlay" class="pin-overlay" aria-modal="true" role="dialog">
+    <div class="brand-emblem" style="width:56px;height:56px;font-size:24px;margin-bottom:12px;">EQ</div>
+    <h2 style="margin:0;font-size:20px;">RailEQ Locked</h2>
+    <p style="margin:6px 0 0;font-size:13px;opacity:0.75;">Enter your 4-digit privacy PIN</p>
+    <div id="pinDots" class="pin-dots">
+      <span class="pin-dot"></span>
+      <span class="pin-dot"></span>
+      <span class="pin-dot"></span>
+      <span class="pin-dot"></span>
+    </div>
+    <div id="pinError" class="pin-error"></div>
+    <div class="pin-pad" id="pinPad">
+      <button class="pin-key" data-digit="1">1</button>
+      <button class="pin-key" data-digit="2">2</button>
+      <button class="pin-key" data-digit="3">3</button>
+      <button class="pin-key" data-digit="4">4</button>
+      <button class="pin-key" data-digit="5">5</button>
+      <button class="pin-key" data-digit="6">6</button>
+      <button class="pin-key" data-digit="7">7</button>
+      <button class="pin-key" data-digit="8">8</button>
+      <button class="pin-key" data-digit="9">9</button>
+      <button class="pin-key" data-action="clear" style="font-size:14px;">Clear</button>
+      <button class="pin-key" data-digit="0">0</button>
+      <button class="pin-key" data-action="back">⌫</button>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-emblem">EQ</div>
+        <div class="brand-text">
+          <h1 class="brand-title" id="headerTitle">RailEQ Ledger</h1>
+          <p class="brand-subtitle" id="headerSubtitle">Private Offline EQ &amp; Goodwill Bank</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeToggleBtn" title="Toggle Dark Mode" aria-label="Toggle Dark Mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" id="lockNowBtn" title="Lock App" aria-label="Lock App" style="display:none;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" id="openSettingsBtn" title="Backup, Export & Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="app-main">
+      <!-- TAB 1: HOME / DASHBOARD -->
+      <section id="tab-home" class="tab-panel active">
+        <div id="backupBanner" class="banner hidden"></div>
+        <div id="sampleBanner" class="banner hidden">
+          <span>Viewing <strong>Sample Data</strong> for preview.</span>
+          <button class="banner-btn" id="clearSampleBannerBtn">Clear Sample</button>
+        </div>
+
+        <!-- Instant "Who can help me?" finder -->
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="search" id="homeQuickSearch" placeholder="Need help? Search 'Medical', 'Police', 'Delhi'..." autocomplete="off" />
+          <button class="clear-btn" id="homeSearchClear" aria-label="Clear">×</button>
+        </div>
+        <div id="homeQuickResults" class="card-list hidden" style="margin-bottom:14px;"></div>
+
+        <!-- KPIs -->
+        <div class="kpi-grid" id="kpiGrid"></div>
+
+        <!-- Pending Charting Queue -->
+        <div class="section-head">
+          <h2 class="section-title">
+            Needs Update (Pending)
+            <span class="count-pill urgent" id="pendingCountPill">0</span>
+          </h2>
+          <button class="link-btn" id="viewAllPendingBtn">See Ledger →</button>
+        </div>
+        <div id="pendingQueue" class="card-list"></div>
+
+        <!-- Top Obliged Contacts -->
+        <div class="section-head">
+          <h2 class="section-title">Top Goodwill Contacts</h2>
+          <button class="link-btn" id="viewAllPeopleBtn">Directory →</button>
+        </div>
+        <div id="topContactsList" class="card-list"></div>
+
+        <!-- Channel & Monthly Breakdown -->
+        <div class="section-head">
+          <h2 class="section-title">EQs by Channel</h2>
+        </div>
+        <div id="channelBreakdown" class="panel-card"></div>
+      </section>
+
+      <!-- TAB 2: EQ LEDGER -->
+      <section id="tab-ledger" class="tab-panel">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="search" id="ledgerSearch" placeholder="Search PNR, train, person, passenger, route..." autocomplete="off" />
+          <button class="clear-btn" id="ledgerSearchClear" aria-label="Clear">×</button>
+        </div>
+
+        <div class="chip-row" id="ledgerStatusChips">
+          <button class="chip active" data-status="all">All</button>
+          <button class="chip" data-status="recommended">Pending</button>
+          <button class="chip" data-status="done">Done</button>
+          <button class="chip" data-status="partial">Partial</button>
+          <button class="chip" data-status="not_done">Not Done</button>
+          <button class="chip" data-status="cancelled">Cancelled</button>
+        </div>
+
+        <div class="controls-row">
+          <select id="ledgerPeriodFilter" class="select-pill" aria-label="Time Period">
+            <option value="all">All Time</option>
+            <option value="month">This Month</option>
+            <option value="90d">Last 90 Days</option>
+            <option value="year">This Year</option>
+          </select>
+          <select id="ledgerChannelFilter" class="select-pill" aria-label="EQ Channel">
+            <option value="all">All Channels</option>
+          </select>
+        </div>
+
+        <div id="ledgerSummaryLine" class="muted" style="margin:0 2px 10px;"></div>
+        <div id="ledgerList" class="card-list"></div>
+      </section>
+
+      <!-- TAB 3: PEOPLE GOODWILL BANK -->
+      <section id="tab-people" class="tab-panel">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input type="search" id="peopleSearch" placeholder="Search name, dept, city, hospital, cadre..." autocomplete="off" />
+          <button class="clear-btn" id="peopleSearchClear" aria-label="Clear">×</button>
+        </div>
+
+        <div class="chip-row" id="domainChips"></div>
+
+        <div class="controls-row">
+          <select id="peopleSort" class="select-pill" aria-label="Sort Contacts">
+            <option value="done_desc">Sort: Most EQs Done</option>
+            <option value="rec_desc">Sort: Most Recommended</option>
+            <option value="recent">Sort: Recently Obliged</option>
+            <option value="net_goodwill">Sort: Highest Goodwill Balance</option>
+            <option value="name_asc">Sort: Name (A–Z)</option>
+          </select>
+          <button class="secondary-btn" id="addPersonBtn" style="padding:9px 13px;font-size:13px;white-space:nowrap;">+ Person</button>
+        </div>
+
+        <div id="peopleSummaryLine" class="muted" style="margin:0 2px 10px;"></div>
+        <div id="peopleList" class="card-list"></div>
+      </section>
+
+      <!-- TAB 4: INSIGHTS / STATS -->
+      <section id="tab-stats" class="tab-panel">
+        <div class="kpi-grid" id="statsKpiGrid"></div>
+
+        <div class="section-head">
+          <h2 class="section-title">Monthly EQs (Recommended vs Done)</h2>
+        </div>
+        <div id="monthlyChart" class="panel-card"></div>
+
+        <div class="section-head">
+          <h2 class="section-title">Goodwill by Help Domain</h2>
+        </div>
+        <div id="domainChart" class="panel-card"></div>
+
+        <div class="section-head">
+          <h2 class="section-title">Colleagues Who Helped You (Cross-Zone)</h2>
+        </div>
+        <div id="colleaguesList" class="panel-card"></div>
+
+        <div class="section-head">
+          <h2 class="section-title">Quick Export</h2>
+        </div>
+        <div class="panel-card btn-row">
+          <button class="primary-btn" id="quickExportXlsxBtn">Download Excel (.xlsx)</button>
+          <button class="secondary-btn" id="quickBackupJsonBtn">Backup (.json)</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Navigation -->
+    <nav class="bottom-nav" aria-label="Main navigation">
+      <div class="bottom-nav-inner">
+        <button class="nav-item active" data-tab="home">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+            <polyline points="9 22 9 12 15 12 15 22"></polyline>
+          </svg>
+          <span>Home</span>
+          <span class="nav-badge" id="navPendingBadge"></span>
+        </button>
+
+        <button class="nav-item" data-tab="ledger">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+            <line x1="16" y1="13" x2="8" y2="13"></line>
+            <line x1="16" y1="17" x2="8" y2="17"></line>
+          </svg>
+          <span>Ledger</span>
+        </button>
+
+        <button class="fab-add" id="fabAddEQ" title="Log New EQ" aria-label="Log New EQ">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+        </button>
+
+        <button class="nav-item" data-tab="people">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+            <circle cx="9" cy="7" r="4"></circle>
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+          </svg>
+          <span>People</span>
+        </button>
+
+        <button class="nav-item" data-tab="stats">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="20" x2="18" y2="10"></line>
+            <line x1="12" y1="20" x2="12" y2="4"></line>
+            <line x1="6" y1="20" x2="6" y2="14"></line>
+          </svg>
+          <span>Insights</span>
+        </button>
+      </div>
+    </nav>
+  </div>
+
+  <!-- MODAL 1: ADD / EDIT EQ (5-Second Entry + WhatsApp Smart Parser) -->
+  <div id="eqModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3 class="sheet-title" id="eqModalTitle">Log EQ Request</h3>
+        <button class="sheet-close" data-close="eqModal" aria-label="Close">×</button>
+      </div>
+      <div class="sheet-body">
+        <div class="paste-box" id="whatsappPasteSection">
+          <div class="paste-head">
+            <span class="paste-label">⚡ WhatsApp Smart Paste</span>
+            <button type="button" class="paste-btn" id="clipboardPasteBtn">Paste from Clipboard</button>
+          </div>
+          <textarea id="waRawInput" aria-label="Paste WhatsApp EQ message" placeholder="Paste WhatsApp EQ message here (e.g., PNR 8241928374 12951 28 Dec 2A 2pax NDLS to MMCT for Dr Sharma)..."></textarea>
+          <div id="parseStatus" class="parse-status"></div>
+        </div>
+
+        <form id="eqForm" novalidate>
+          <input type="hidden" id="eqId" />
+          <input type="hidden" id="eqContactId" />
+
+          <!-- Obliged Person Autocomplete -->
+          <div class="field autocomplete-wrap">
+            <label for="eqContactSearch">Obliged Person (Who requested the EQ) *</label>
+            <input type="text" id="eqContactSearch" placeholder="Type name, dept, or city (or create new)..." autocomplete="off" required />
+            <div id="contactAutocomplete" class="autocomplete-list"></div>
+          </div>
+
+          <!-- Inline Quick-Create New Contact -->
+          <div id="inlineNewContactBox" class="inline-new-box hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <strong style="font-size:13px;">New Person Details</strong>
+              <button type="button" id="cancelInlineContact" class="muted" style="font-weight:700;">Cancel</button>
+            </div>
+            <div class="field-grid">
+              <div class="field" style="margin-bottom:8px;">
+                <label for="inlineDesignation">Designation</label>
+                <input type="text" id="inlineDesignation" placeholder="e.g., Cardiologist, SP, DM" />
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="inlineOrg">Org / Dept</label>
+                <input type="text" id="inlineOrg" placeholder="e.g., AIIMS, IPS, SBI" />
+              </div>
+            </div>
+            <div class="field-grid">
+              <div class="field" style="margin-bottom:8px;">
+                <label for="inlineCity">City / Posting</label>
+                <input type="text" id="inlineCity" placeholder="e.g., New Delhi, Lucknow" />
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="inlinePhone">Phone / WhatsApp</label>
+                <input type="tel" id="inlinePhone" placeholder="10-digit mobile" />
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label>Where can they help you? (Tap tags)</label>
+              <div id="inlineDomainPicker" class="domain-picker"></div>
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label for="eqPnr">PNR Number</label>
+              <input type="text" id="eqPnr" inputmode="numeric" maxlength="10" placeholder="10-digit PNR" />
+            </div>
+            <div class="field">
+              <label for="eqTrainNo">Train No.</label>
+              <input type="text" id="eqTrainNo" inputmode="numeric" maxlength="5" placeholder="e.g., 12951" />
+            </div>
+          </div>
+
+          <div class="field-grid-3">
+            <div class="field">
+              <label for="eqJourneyDate">Journey Date</label>
+              <input type="date" id="eqJourneyDate" />
+            </div>
+            <div class="field">
+              <label for="eqClass">Class</label>
+              <select id="eqClass">
+                <option value="">—</option>
+                <option value="1A">1A</option>
+                <option value="2A">2A</option>
+                <option value="3A">3A</option>
+                <option value="3E">3E</option>
+                <option value="EC">EC</option>
+                <option value="CC">CC</option>
+                <option value="SL">SL</option>
+                <option value="2S">2S</option>
+                <option value="FC">FC</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="eqPax">Pax</label>
+              <input type="number" id="eqPax" min="1" max="12" value="1" />
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label for="eqRoute">Route (Optional)</label>
+              <input type="text" id="eqRoute" placeholder="e.g., NDLS → MMCT" />
+            </div>
+            <div class="field">
+              <label for="eqPassenger">Passenger (if different)</label>
+              <input type="text" id="eqPassenger" placeholder="e.g., Self / Brother" />
+            </div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field">
+              <label for="eqChannel">EQ Channel</label>
+              <select id="eqChannel"></select>
+            </div>
+            <div class="field" id="helpedByWrap">
+              <label for="eqHelpedBy">Helped By (Colleague)</label>
+              <input type="text" id="eqHelpedBy" placeholder="e.g., Sr. DCM CR" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Status</label>
+            <div class="status-pills" id="eqStatusPills">
+              <button type="button" class="status-opt selected" data-val="recommended">Pending</button>
+              <button type="button" class="status-opt" data-val="done">✓ Done</button>
+              <button type="button" class="status-opt" data-val="partial">½ Partial</button>
+              <button type="button" class="status-opt" data-val="not_done">✕ Not Done</button>
+              <button type="button" class="status-opt" data-val="cancelled">Cancelled</button>
+            </div>
+            <input type="hidden" id="eqStatus" value="recommended" />
+          </div>
+
+          <div class="field">
+            <label for="eqNotes">Notes (Optional)</label>
+            <textarea id="eqNotes" rows="2" placeholder="Berth preference, VIP ref, chart follow-up..."></textarea>
+          </div>
+
+          <div class="form-footer">
+            <button type="button" id="deleteEqBtn" class="danger-btn hidden">Delete</button>
+            <button type="submit" class="primary-btn" id="saveEqBtn">Save EQ</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: ADD / EDIT PERSON -->
+  <div id="personModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3 class="sheet-title" id="personModalTitle">Add Person</h3>
+        <button class="sheet-close" data-close="personModal" aria-label="Close">×</button>
+      </div>
+      <div class="sheet-body">
+        <form id="personForm" novalidate>
+          <input type="hidden" id="personId" />
+          <div class="field">
+            <label for="personName">Full Name *</label>
+            <input type="text" id="personName" placeholder="e.g., Dr. Anil Sharma" required />
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="personDesignation">Designation / Cadre</label>
+              <input type="text" id="personDesignation" placeholder="e.g., IAS 2016, Cardiologist" />
+            </div>
+            <div class="field">
+              <label for="personOrg">Organization / Dept</label>
+              <input type="text" id="personOrg" placeholder="e.g., AIIMS, UP Police" />
+            </div>
+          </div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="personCity">City / Posting</label>
+              <input type="text" id="personCity" placeholder="e.g., New Delhi" />
+            </div>
+            <div class="field">
+              <label for="personPhone">Phone / WhatsApp</label>
+              <input type="tel" id="personPhone" placeholder="10-digit number" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Where can they help you? (Select all that apply)</label>
+            <div id="personDomainPicker" class="domain-picker"></div>
+          </div>
+          <div class="field">
+            <label for="personCustomDomain">Add Custom Tag (Optional)</label>
+            <div style="display:flex;gap:7px;">
+              <input type="text" id="personCustomDomain" placeholder="e.g., Passport Office, Customs..." />
+              <button type="button" class="secondary-btn" id="addCustomDomainBtn" style="padding:8px 13px;">Add</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="personNotes">Relationship / Notes</label>
+            <textarea id="personNotes" rows="3" placeholder="How you know them, what kind of help they can offer..."></textarea>
+          </div>
+          <div class="form-footer">
+            <button type="button" id="deletePersonBtn" class="danger-btn hidden">Delete</button>
+            <button type="submit" class="primary-btn">Save Person</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 3: PERSON PROFILE (Full EQ History + Reciprocity) -->
+  <div id="profileModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3 class="sheet-title">Goodwill Profile</h3>
+        <button class="sheet-close" data-close="profileModal" aria-label="Close">×</button>
+      </div>
+      <div class="sheet-body" id="profileBody"></div>
+    </div>
+  </div>
+
+  <!-- MODAL 4: LOG HELP TAKEN BACK (Reciprocity) -->
+  <div id="favorModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3 class="sheet-title">Log Help Taken Back</h3>
+        <button class="sheet-close" data-close="favorModal" aria-label="Close">×</button>
+      </div>
+      <div class="sheet-body">
+        <form id="favorForm" novalidate>
+          <input type="hidden" id="favorContactId" />
+          <p class="muted" id="favorPersonLabel" style="margin-top:0;"></p>
+          <div class="field">
+            <label for="favorDate">Date</label>
+            <input type="date" id="favorDate" />
+          </div>
+          <div class="field">
+            <label for="favorSummary">What help did they provide? *</label>
+            <input type="text" id="favorSummary" placeholder="e.g., Priority hospital appointment, local coordination..." required />
+          </div>
+          <div class="field">
+            <label for="favorNotes">Notes (Optional)</label>
+            <textarea id="favorNotes" rows="2" placeholder="Any context to remember..."></textarea>
+          </div>
+          <div class="form-footer">
+            <button type="submit" class="primary-btn">Save Reciprocity Entry</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 5: SETTINGS, PRIVACY PIN & BACKUPS -->
+  <div id="settingsModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="sheet">
+      <div class="sheet-header">
+        <h3 class="sheet-title">Privacy, Backup &amp; Export</h3>
+        <button class="sheet-close" data-close="settingsModal" aria-label="Close">×</button>
+      </div>
+      <div class="sheet-body">
+        <div class="settings-group">
+          <h4>Officer Profile (Optional)</h4>
+          <div class="field-grid">
+            <div class="field" style="margin-bottom:8px;">
+              <label for="setOfficerName">Your Name / Title</label>
+              <input type="text" id="setOfficerName" placeholder="e.g., Sr. DOM / IRTS" />
+            </div>
+            <div class="field" style="margin-bottom:8px;">
+              <label for="setDivision">Division / Zone</label>
+              <input type="text" id="setDivision" placeholder="e.g., Delhi Div / NR" />
+            </div>
+          </div>
+          <button type="button" class="secondary-btn" id="saveProfileSettingsBtn" style="width:100%;">Update Header Profile</button>
+        </div>
+
+        <div class="settings-group">
+          <h4>Export &amp; Backup (100% Local Data)</h4>
+          <p class="muted" id="lastBackupLabel" style="margin-top:0;"></p>
+          <div class="btn-stack">
+            <button type="button" class="primary-btn" id="exportXlsxBtn">📊 Download Excel Workbook (.xlsx)</button>
+            <button type="button" class="secondary-btn" id="exportCsvBtn">📄 Export EQ Ledger as CSV</button>
+            <div class="btn-row">
+              <button type="button" class="secondary-btn" id="exportJsonBtn">💾 Full JSON Backup</button>
+              <button type="button" class="secondary-btn" id="importJsonTriggerBtn">📂 Restore Backup</button>
+            </div>
+            <input type="file" id="importJsonInput" aria-label="Restore JSON Backup File" accept=".json,application/json" class="hidden" />
+          </div>
+        </div>
+
+        <div class="settings-group">
+          <h4>4-Digit Privacy PIN Lock</h4>
+          <p class="muted" id="pinStatusLabel" style="margin-top:0;"></p>
+          <form onsubmit="return false;" style="display:flex;gap:8px;align-items:center;">
+            <input type="password" id="newPinInput" aria-label="4-digit Privacy PIN" inputmode="numeric" maxlength="4" placeholder="Enter 4 digits" style="flex:1;background:var(--surface);border:1.5px solid var(--border);border-radius:10px;padding:10px 12px;" />
+            <button type="button" class="secondary-btn" id="setPinBtn">Set PIN</button>
+            <button type="button" class="danger-btn hidden" id="removePinBtn">Remove</button>
+          </form>
+        </div>
+
+        <div class="settings-group">
+          <h4>Sample Data &amp; Reset</h4>
+          <div class="btn-row">
+            <button type="button" class="secondary-btn" id="loadSampleBtn">Load Demo Data</button>
+            <button type="button" class="danger-btn" id="wipeAllBtn">Wipe All Data</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
