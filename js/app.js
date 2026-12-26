@@ -9,6 +9,7 @@ import {
   uid
 } from './storage.js';
 import { parseWhatsAppEQ } from './parser.js';
+import { parsePnrPageText } from './pnr-parser.js';
 import { buildCsvString, buildEQWorkbookBytes } from './xlsx-export.js';
 
 const STATUS_META = {
@@ -21,19 +22,31 @@ const STATUS_META = {
 
 let state = createEmptyState();
 let activeTab = 'home';
+let homeMode = 'pending'; // 'pending' | 'all_dates'
 let ledgerFilterStatus = 'all';
 let ledgerFilterPeriod = 'all';
-let ledgerFilterChannel = 'all';
+let ledgerExactDate = '';
 let ledgerQuery = '';
 let peopleDomainFilter = 'all';
 let peopleQuery = '';
 let peopleSort = 'done_desc';
 let inlineSelectedDomains = new Set();
 let personSelectedDomains = new Set();
+let expandedEqIds = new Set();
 let currentPinBuffer = '';
 let toastTimer = null;
 
+// Native PNR Checker / Batch Loop state
+let activePnrCheckResolver = null;
+let activeCheckingEqId = null;
+let batchRunning = false;
+let batchAbort = false;
+
 const $ = (id) => document.getElementById(id);
+
+function isNativeAndroid() {
+  return Boolean(window.RailEQNative && typeof window.RailEQNative.checkPnr === 'function');
+}
 
 function esc(str) {
   return String(str ?? '')
@@ -46,10 +59,13 @@ function esc(str) {
 
 function todayIso() {
   const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function offsetIso(days) {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function formatDateShort(iso) {
@@ -59,6 +75,24 @@ function formatDateShort(iso) {
   const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: '2-digit' });
+}
+
+function formatDateGroupHeader(iso) {
+  if (!iso || iso === 'undated') {
+    return { title: 'No Journey Date', badge: '', badgeCls: '' };
+  }
+  const today = todayIso();
+  const tomorrow = offsetIso(1);
+  const yesterday = offsetIso(-1);
+  const parts = iso.slice(0, 10).split('-');
+  const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  const full = d.toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' });
+
+  if (iso === today) return { title: `Today · ${d.toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short' })}`, badge: 'Today', badgeCls: 'today' };
+  if (iso === tomorrow) return { title: `Tomorrow · ${d.toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short' })}`, badge: 'Upcoming', badgeCls: '' };
+  if (iso === yesterday) return { title: `Yesterday · ${d.toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short' })}`, badge: 'Charted', badgeCls: 'overdue' };
+  if (iso < today) return { title: full, badge: 'Past', badgeCls: 'overdue' };
+  return { title: full, badge: 'Upcoming', badgeCls: '' };
 }
 
 function getInitials(name) {
@@ -72,8 +106,7 @@ function getInitials(name) {
 }
 
 function allDomains() {
-  const custom = state.settings.customDomains || [];
-  return [...new Set([...DEFAULT_DOMAINS, ...custom])];
+  return [...new Set([...DEFAULT_DOMAINS, ...(state.settings.customDomains || [])])];
 }
 
 function showToast(msg, duration = 2600) {
@@ -102,16 +135,12 @@ function getContactStats(contactId) {
   const effectiveDone = done + partial;
   const resolved = done + partial + notDone;
   const rate = resolved ? Math.round((effectiveDone / resolved) * 100) : null;
-  const paxHelped = eqs
-    .filter((e) => e.status === 'done' || e.status === 'partial')
-    .reduce((sum, e) => sum + Number(e.paxCount || 1), 0);
   const lastDate = eqs
     .map((e) => e.journeyDate || (e.createdAt || '').slice(0, 10))
     .filter(Boolean)
     .sort()
     .pop() || '';
   const favorsTaken = state.favorsTaken.filter((f) => f.contactId === contactId);
-  const netGoodwill = effectiveDone - favorsTaken.length;
   return {
     eqs,
     recommended,
@@ -121,10 +150,9 @@ function getContactStats(contactId) {
     pending,
     notDone,
     rate,
-    paxHelped,
     lastDate,
     favorsTaken,
-    netGoodwill
+    netGoodwill: effectiveDone - favorsTaken.length
   };
 }
 
@@ -135,8 +163,7 @@ function openModal(id) {
 
 function closeModal(id) {
   $(id).classList.remove('open');
-  const anyOpen = document.querySelector('.modal-backdrop.open');
-  if (!anyOpen) document.body.style.overflow = '';
+  if (!document.querySelector('.modal-backdrop.open')) document.body.style.overflow = '';
 }
 
 function applyTheme() {
@@ -156,21 +183,222 @@ function applyTheme() {
 function applyHeader() {
   const name = (state.settings.officerName || '').trim();
   const div = (state.settings.division || '').trim();
-  $('headerTitle').textContent = name ? `${name} — RailEQ` : 'RailEQ Ledger';
-  $('headerSubtitle').textContent = div || 'Private Offline EQ & Goodwill Bank';
+  $('headerTitle').textContent = name ? `${name} · RailEQ` : 'RailEQ';
+  $('headerSubtitle').textContent = div || (isNativeAndroid() ? 'Android App · Offline EQ Ledger' : 'Daily EQ Register');
   $('lockNowBtn').style.display = state.settings.pinHash ? 'grid' : 'none';
 }
 
 function switchTab(tabName) {
   activeTab = tabName;
   document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
-  const panel = $(`tab-${tabName}`);
-  if (panel) panel.classList.add('active');
+  $(`tab-${tabName}`)?.classList.add('active');
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === tabName);
   });
   window.scrollTo({ top: 0, behavior: 'instant' });
   renderAll();
+}
+
+function openExternal(url) {
+  if (isNativeAndroid() && typeof window.RailEQNative.openExternal === 'function') {
+    window.RailEQNative.openExternal(url);
+  } else {
+    window.open(url, '_blank', 'noopener');
+  }
+}
+
+/* ==================== PNR STATUS CHECKER (NATIVE APK + PWA FALLBACK) ==================== */
+
+async function applyParsedPnrToEq(eqId, parsed) {
+  const eq = state.eqs.find((e) => e.id === eqId);
+  if (!eq || !parsed || !parsed.recognized) return { updated: false, eq };
+
+  eq.lastCheckedAt = new Date().toISOString();
+  eq.liveStatus = parsed.summary || '';
+
+  if (parsed.invalid) {
+    await persist();
+    return { updated: true, statusChanged: false, summary: parsed.summary, eq };
+  }
+
+  let statusChanged = false;
+  if (parsed.suggestedStatus && parsed.suggestedStatus !== eq.status) {
+    eq.status = parsed.suggestedStatus;
+    eq.updatedAt = new Date().toISOString();
+    statusChanged = true;
+  }
+
+  // Append berth info cleanly into notes if confirmed and not already present
+  if (parsed.berths && parsed.berths.length) {
+    const berthNote = `Berths: ${parsed.berths.join(', ')}`;
+    if (!(eq.notes || '').includes(berthNote)) {
+      eq.notes = eq.notes ? `${eq.notes} | ${berthNote}` : berthNote;
+    }
+  }
+
+  await persist();
+  return { updated: true, statusChanged, summary: parsed.summary, eq };
+}
+
+function triggerNativePnrCheck(pnr, eqId, autoCloseOnCapture = true) {
+  return new Promise((resolve) => {
+    activeCheckingEqId = eqId;
+    activePnrCheckResolver = resolve;
+    renderAll();
+    try {
+      window.RailEQNative.checkPnr(pnr, eqId, autoCloseOnCapture ? 'auto' : 'manual');
+    } catch (err) {
+      activeCheckingEqId = null;
+      activePnrCheckResolver = null;
+      resolve({ ok: false, reason: String(err) });
+    }
+  });
+}
+
+// Native Android callback invoked by PnrCheckerDialog.kt
+window.onNativePnrResult = async (payloadJson) => {
+  const resolver = activePnrCheckResolver;
+  activePnrCheckResolver = null;
+  activeCheckingEqId = null;
+
+  let payload = payloadJson;
+  if (typeof payloadJson === 'string') {
+    try {
+      payload = JSON.parse(payloadJson);
+    } catch {
+      payload = { ok: false, reason: 'parse_error' };
+    }
+  }
+
+  if (payload && payload.ok && payload.pageText && payload.eqId) {
+    const parsed = parsePnrPageText(payload.pageText, payload.pnr || '');
+    if (parsed.recognized) {
+      const outcome = await applyParsedPnrToEq(payload.eqId, parsed);
+      renderAll();
+      if (resolver) resolver({ ok: true, parsed, outcome });
+      else showToast(`PNR ${payload.pnr}: ${parsed.summary}`, 3400);
+      return;
+    }
+  }
+
+  renderAll();
+  if (resolver) resolver({ ok: false, reason: payload?.reason || 'cancelled' });
+  else if (payload?.reason && payload.reason !== 'closed_by_user') {
+    showToast('Could not read PNR status automatically — update manually if seen');
+  }
+};
+
+// Native Android Share-from-WhatsApp callback
+window.onNativeSharedText = (sharedText) => {
+  if (!sharedText || !String(sharedText).trim()) return;
+  openEQModal();
+  $('waRawInput').value = String(sharedText).trim();
+  runSmartParse(String(sharedText).trim());
+  showToast('Imported shared WhatsApp message');
+};
+
+// Native Android Back button support
+window.onNativeBackPressed = () => {
+  const openModals = [...document.querySelectorAll('.modal-backdrop.open')];
+  if (openModals.length) {
+    closeModal(openModals[openModals.length - 1].id);
+    return true;
+  }
+  if (activeTab !== 'home') {
+    switchTab('home');
+    return true;
+  }
+  return false;
+};
+
+async function checkSingleEQStatus(eqId) {
+  const eq = state.eqs.find((e) => e.id === eqId);
+  if (!eq) return;
+  const pnr = (eq.pnr || '').replace(/\D/g, '');
+  if (pnr.length !== 10) {
+    showToast('Add a valid 10-digit PNR first (tap Edit)');
+    return;
+  }
+
+  if (isNativeAndroid()) {
+    const res = await triggerNativePnrCheck(pnr, eq.id, true);
+    if (res.ok && res.parsed) {
+      showToast(`PNR ${pnr}: ${res.parsed.summary}`, 3500);
+    }
+    return;
+  }
+
+  // Web/PWA fallback: copy PNR + open ConfirmTkt pre-filled directly in browser
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(pnr);
+  } catch {
+    // Ignore clipboard failure
+  }
+  showToast(`Opening ConfirmTkt for PNR ${pnr}…`);
+  openExternal(`https://www.confirmtkt.com/pnr-status/${pnr}`);
+}
+
+async function checkAllPendingStatuses() {
+  if (batchRunning) return;
+  const targets = state.eqs
+    .filter((e) => e.status === 'recommended' && (e.pnr || '').replace(/\D/g, '').length === 10)
+    .sort((a, b) => (a.journeyDate || '9999').localeCompare(b.journeyDate || '9999'));
+
+  if (!targets.length) {
+    showToast('No pending EQs with a 10-digit PNR to check');
+    return;
+  }
+
+  if (!isNativeAndroid()) {
+    showToast('Install the Android APK for automated Check All Status; opening first PNR on ConfirmTkt…', 3800);
+    await checkSingleEQStatus(targets[0].id);
+    return;
+  }
+
+  batchRunning = true;
+  batchAbort = false;
+  $('batchCheckBar').classList.remove('hidden');
+  $('checkAllPendingBtn').disabled = true;
+
+  let confirmed = 0;
+  let stillPending = 0;
+  let failed = 0;
+
+  for (let i = 0; i < targets.length; i++) {
+    if (batchAbort) break;
+    const eq = targets[i];
+    const pnr = eq.pnr.replace(/\D/g, '');
+    const pct = Math.round(((i) / targets.length) * 100);
+    $('batchProgressText').textContent = `Checking ${i + 1} of ${targets.length}`;
+    $('batchProgressFill').style.width = `${Math.max(8, pct)}%`;
+    $('batchSubText').textContent = `PNR ${pnr} (${eq.contactNameSnapshot || 'EQ'})…`;
+
+    const res = await triggerNativePnrCheck(pnr, eq.id, true);
+    if (res.ok && res.parsed) {
+      if (res.parsed.suggestedStatus === 'done' || res.parsed.suggestedStatus === 'partial') confirmed++;
+      else stillPending++;
+      $('batchSubText').textContent = `PNR ${pnr} → ${res.parsed.summary}`;
+    } else {
+      failed++;
+      if (res.reason === 'closed_by_user') {
+        batchAbort = true;
+        break;
+      }
+    }
+
+    // Polite 3.5s pause between PNRs so ConfirmTkt doesn't rate-limit
+    if (i < targets.length - 1 && !batchAbort) {
+      $('batchProgressFill').style.width = `${Math.round(((i + 1) / targets.length) * 100)}%`;
+      await new Promise((r) => setTimeout(r, 3500));
+    }
+  }
+
+  $('batchProgressFill').style.width = '100%';
+  batchRunning = false;
+  $('checkAllPendingBtn').disabled = false;
+  setTimeout(() => $('batchCheckBar').classList.add('hidden'), 1400);
+  renderAll();
+  showToast(`Done checking: ${confirmed} confirmed, ${stillPending} still waiting${failed ? `, ${failed} skipped` : ''}`, 4000);
 }
 
 /* ==================== WHATSAPP REPLY HELPER ==================== */
@@ -188,22 +416,133 @@ function openWhatsAppStatus(eq) {
   } else if (eq.status === 'not_done') {
     statusLine = `Regret that EQ for ${pnrTxt}${trainTxt} could not be accommodated due to heavy rush/quota constraints.`;
   } else {
-    statusLine = `EQ recommendation has been submitted for ${pnrTxt}${trainTxt}. Will update after charting.`;
+    statusLine = `EQ recommendation submitted for ${pnrTxt}${trainTxt}. Will update after charting.`;
   }
 
   if (phone.length >= 10) {
     const intl = phone.length === 10 ? `91${phone}` : phone;
-    window.open(`https://wa.me/${intl}?text=${encodeURIComponent(statusLine)}`, '_blank', 'noopener');
+    openExternal(`https://wa.me/${intl}?text=${encodeURIComponent(statusLine)}`);
   } else if (navigator.clipboard) {
-    navigator.clipboard.writeText(statusLine).then(() => {
-      showToast('WhatsApp update copied to clipboard');
-    });
+    navigator.clipboard.writeText(statusLine).then(() => showToast('WhatsApp update copied'));
   } else {
     showToast(statusLine, 4000);
   }
 }
 
-/* ==================== RENDERING ==================== */
+/* ==================== DATEWISE GROUPING & CLEAN CARDS ==================== */
+
+function renderCompactEQCard(eq) {
+  const contact = getContactById(eq.contactId);
+  const personName = contact ? contact.name : (eq.contactNameSnapshot || 'Unknown');
+  const roleShort = contact ? [contact.designation, contact.org].filter(Boolean).join(', ') : '';
+  const st = STATUS_META[eq.status] || STATUS_META.recommended;
+  const today = todayIso();
+  const isOverdue = eq.status === 'recommended' && eq.journeyDate && eq.journeyDate <= today;
+  const isExpanded = expandedEqIds.has(eq.id);
+  const isChecking = activeCheckingEqId === eq.id;
+  const hasValidPnr = (eq.pnr || '').replace(/\D/g, '').length === 10;
+
+  const subParts = [];
+  if (eq.trainNo) subParts.push(`🚆 ${esc(eq.trainNo)}`);
+  if (eq.travelClass) subParts.push(esc(eq.travelClass));
+  if (eq.paxCount) subParts.push(`${Number(eq.paxCount)}p`);
+  if (eq.pnr) subParts.push(`<span class="mono-inline">${esc(eq.pnr)}</span>`);
+  if (eq.route) subParts.push(esc(eq.route));
+
+  const liveHtml = eq.liveStatus
+    ? `<div class="live-chip ${eq.status === 'done' ? 'cnf' : ''}">● ${esc(eq.liveStatus)}</div>`
+    : '';
+
+  const actionBar =
+    eq.status === 'recommended'
+      ? `
+        <div class="eq-row-bar">
+          ${
+            hasValidPnr
+              ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}">${isChecking ? '⏳ Checking…' : '🔍 Check Status'}</button>`
+              : ''
+          }
+          <button class="act-btn done" data-resolve-eq="${esc(eq.id)}" data-new-status="done">✓ Done</button>
+          <button class="act-btn compact-icon" data-toggle-expand="${esc(eq.id)}" aria-label="More options">${isExpanded ? '▴' : '⋯'}</button>
+        </div>
+      `
+      : '';
+
+  return `
+    <article class="eq-row-card ${isOverdue ? 'overdue' : ''} ${isExpanded ? 'expanded' : ''} ${isChecking ? 'checking' : ''}" data-eq-card="${esc(eq.id)}">
+      <div class="eq-row-main" data-toggle-expand="${esc(eq.id)}">
+        <div class="eq-row-top">
+          <div class="eq-row-name">${esc(personName)}</div>
+          <span class="status-badge ${st.cls}">${st.label}</span>
+        </div>
+        <div class="eq-row-sub">${subParts.join('<span class="dot-sep">·</span>') || '<span class="muted">No ticket details</span>'}</div>
+        ${liveHtml}
+      </div>
+
+      ${actionBar}
+
+      <div class="eq-details">
+        ${roleShort ? `<div class="detail-line"><strong>Contact:</strong> ${esc(roleShort)}${contact?.city ? ` (${esc(contact.city)})` : ''}</div>` : ''}
+        ${eq.passengerName ? `<div class="detail-line"><strong>Passenger:</strong> ${esc(eq.passengerName)}</div>` : ''}
+        ${eq.channel ? `<div class="detail-line"><strong>Channel:</strong> ${esc(eq.channel)}${eq.helpedBy ? ` · Via ${esc(eq.helpedBy)}` : ''}</div>` : ''}
+        ${eq.journeyDate ? `<div class="detail-line"><strong>Journey Date:</strong> ${esc(formatDateShort(eq.journeyDate))}</div>` : ''}
+        ${eq.notes ? `<div class="eq-notes">${esc(eq.notes)}</div>` : ''}
+        <div class="detail-actions">
+          ${
+            eq.status === 'recommended'
+              ? `
+                <button class="act-btn partial" data-resolve-eq="${esc(eq.id)}" data-new-status="partial">½ Partial</button>
+                <button class="act-btn notdone" data-resolve-eq="${esc(eq.id)}" data-new-status="not_done">✕ Not Done</button>
+              `
+              : `<button class="act-btn wa" data-wa-eq="${esc(eq.id)}">💬 WA Update</button>`
+          }
+          ${hasValidPnr && eq.status !== 'recommended' ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}">🔍 Re-check</button>` : ''}
+          <button class="act-btn" data-edit-eq="${esc(eq.id)}">✎ Edit</button>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderDatewiseGroups(eqList, { ascending = true } = {}) {
+  const groups = new Map();
+  for (const eq of eqList) {
+    const key = eq.journeyDate ? eq.journeyDate.slice(0, 10) : 'undated';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(eq);
+  }
+
+  const keys = [...groups.keys()].sort((a, b) => {
+    if (a === 'undated') return 1;
+    if (b === 'undated') return -1;
+    return ascending ? a.localeCompare(b) : b.localeCompare(a);
+  });
+
+  return keys
+    .map((dateKey) => {
+      const items = groups.get(dateKey);
+      const hdr = formatDateGroupHeader(dateKey);
+      const doneInGroup = items.filter((e) => e.status === 'done' || e.status === 'partial').length;
+      const pendingInGroup = items.filter((e) => e.status === 'recommended').length;
+      const tallyParts = [`${items.length} EQ${items.length === 1 ? '' : 's'}`];
+      if (pendingInGroup) tallyParts.push(`${pendingInGroup} pending`);
+      else if (doneInGroup) tallyParts.push(`${doneInGroup} done`);
+
+      return `
+        <div class="date-group">
+          <div class="date-header">
+            <div class="date-header-left">
+              <span class="date-title">${esc(hdr.title)}</span>
+              ${hdr.badge ? `<span class="date-badge ${hdr.badgeCls}">${esc(hdr.badge)}</span>` : ''}
+            </div>
+            <span class="date-tally">${esc(tallyParts.join(' · '))}</span>
+          </div>
+          ${items.map((e) => renderCompactEQCard(e)).join('')}
+        </div>
+      `;
+    })
+    .join('');
+}
 
 function renderBanners() {
   const hasSample = state.contacts.some((c) => c.isSample) || state.eqs.some((e) => e.isSample);
@@ -216,8 +555,8 @@ function renderBanners() {
     if (daysAgo >= 14) {
       backupBanner.classList.remove('hidden');
       backupBanner.innerHTML = `
-        <span>${last ? `Last backup was <strong>${daysAgo} days ago</strong>.` : 'No backup saved yet.'} Protect your local data.</span>
-        <button class="banner-btn" id="bannerQuickBackup">Backup Now</button>
+        <span>${last ? `Last backup: <strong>${daysAgo}d ago</strong>.` : 'No backup saved yet.'}</span>
+        <button class="banner-btn" id="bannerQuickBackup">Backup</button>
       `;
       $('bannerQuickBackup').addEventListener('click', exportJsonBackup);
     } else {
@@ -228,79 +567,130 @@ function renderBanners() {
   }
 }
 
-function renderEQCard(eq, { showQuickResolve = false } = {}) {
-  const contact = getContactById(eq.contactId);
-  const personName = contact ? contact.name : (eq.contactNameSnapshot || 'Unknown Person');
-  const subRole = contact
-    ? [contact.designation, contact.org, contact.city].filter(Boolean).join(' · ')
-    : '';
-  const st = STATUS_META[eq.status] || STATUS_META.recommended;
-  const today = todayIso();
-  const isOverdue = eq.status === 'recommended' && eq.journeyDate && eq.journeyDate <= today;
+function renderHome() {
+  renderBanners();
 
-  const metaTags = [];
-  if (eq.pnr) metaTags.push(`<span class="meta-tag mono">PNR ${esc(eq.pnr)}</span>`);
-  if (eq.trainNo) metaTags.push(`<span class="meta-tag">🚆 ${esc(eq.trainNo)}</span>`);
-  if (eq.journeyDate) metaTags.push(`<span class="meta-tag">📅 ${esc(formatDateShort(eq.journeyDate))}</span>`);
-  if (eq.travelClass) metaTags.push(`<span class="meta-tag">${esc(eq.travelClass)}</span>`);
-  if (eq.paxCount) metaTags.push(`<span class="meta-tag">👤 ${Number(eq.paxCount)} pax</span>`);
-  if (eq.route) metaTags.push(`<span class="meta-tag">${esc(eq.route)}</span>`);
-  if (eq.channel) metaTags.push(`<span class="meta-tag">${esc(eq.channel)}</span>`);
+  const totalRec = state.eqs.length;
+  const totalDone = state.eqs.filter((e) => e.status === 'done' || e.status === 'partial').length;
+  const totalPending = state.eqs.filter((e) => e.status === 'recommended').length;
+  const pendingWithPnr = state.eqs.filter(
+    (e) => e.status === 'recommended' && (e.pnr || '').replace(/\D/g, '').length === 10
+  ).length;
 
-  const passengerLine = eq.passengerName
-    ? `<div class="eq-subline">Passenger: <strong>${esc(eq.passengerName)}</strong></div>`
-    : '';
-  const helpedByLine = eq.helpedBy
-    ? `<div class="eq-subline">Via Colleague: <strong>${esc(eq.helpedBy)}</strong></div>`
-    : '';
+  $('statStrip').innerHTML = `
+    <button class="stat-cell" data-jump="pending">
+      <div class="stat-num" style="color:var(--pending-text);">${totalPending}</div>
+      <div class="stat-lbl">Pending</div>
+    </button>
+    <button class="stat-cell" data-jump="done">
+      <div class="stat-num" style="color:var(--done-text);">${totalDone}</div>
+      <div class="stat-lbl">Done</div>
+    </button>
+    <button class="stat-cell" data-jump="all">
+      <div class="stat-num">${totalRec}</div>
+      <div class="stat-lbl">Total</div>
+    </button>
+    <button class="stat-cell" data-jump="people">
+      <div class="stat-num">${state.contacts.length}</div>
+      <div class="stat-lbl">People</div>
+    </button>
+  `;
 
-  const quickButtons = showQuickResolve
-    ? `
-      <div class="eq-actions">
-        <button class="act-btn done" data-resolve-eq="${esc(eq.id)}" data-new-status="done">✓ Done</button>
-        <button class="act-btn partial" data-resolve-eq="${esc(eq.id)}" data-new-status="partial">½ Partial</button>
-        <button class="act-btn notdone" data-resolve-eq="${esc(eq.id)}" data-new-status="not_done">✕ Not Done</button>
-      </div>
-    `
-    : `
-      <div class="eq-actions">
-        ${
-          eq.status === 'recommended'
-            ? `<button class="act-btn done" data-resolve-eq="${esc(eq.id)}" data-new-status="done">✓ Mark Done</button>`
-            : `<button class="act-btn wa" data-wa-eq="${esc(eq.id)}">💬 WhatsApp Update</button>`
-        }
-        <button class="act-btn" data-edit-eq="${esc(eq.id)}">✎ Edit</button>
+  $('checkAllPendingBtn').disabled = batchRunning || pendingWithPnr === 0;
+  $('checkAllPendingBtn').innerHTML = pendingWithPnr
+    ? `<span>🔄 Check All (${pendingWithPnr})</span>`
+    : `<span>🔄 Check All</span>`;
+
+  document.querySelectorAll('#homeViewToggle .seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.homeMode === homeMode);
+  });
+
+  if (!state.eqs.length) {
+    $('datewiseAgenda').innerHTML = `
+      <div class="empty-state">
+        <h3>Clean &amp; Ready</h3>
+        <p>Tap the gold <strong>+</strong> button to paste a WhatsApp EQ message, or try demo data to preview the datewise agenda.</p>
+        <div class="btn-row" style="max-width:320px;margin:0 auto;">
+          <button class="primary-btn gold" id="emptyAddFirstBtn">+ Log EQ</button>
+          <button class="secondary-btn" id="emptyLoadSampleBtn">Demo Data</button>
+        </div>
       </div>
     `;
+    $('emptyAddFirstBtn')?.addEventListener('click', () => openEQModal());
+    $('emptyLoadSampleBtn')?.addEventListener('click', handleLoadSampleData);
+    return;
+  }
 
-  return `
-    <article class="eq-card ${isOverdue ? 'overdue' : ''}" data-eq-card="${esc(eq.id)}">
-      <div class="eq-top">
-        <div style="min-width:0;flex:1;">
-          <div class="eq-person">${esc(personName)}</div>
-          ${subRole ? `<div class="eq-subline">${esc(subRole)}</div>` : ''}
-          ${passengerLine}
-          ${helpedByLine}
-        </div>
-        <span class="status-badge ${st.cls}">${st.label}</span>
+  const list =
+    homeMode === 'pending'
+      ? state.eqs.filter((e) => e.status === 'recommended')
+      : state.eqs;
+
+  if (!list.length) {
+    $('datewiseAgenda').innerHTML = `
+      <div class="empty-state">
+        <h3>All Caught Up ✓</h3>
+        <p>No pending EQs waiting for confirmation. Switch to <strong>All Dates</strong> to review your datewise register.</p>
       </div>
-      ${metaTags.length ? `<div class="eq-meta">${metaTags.join('')}</div>` : ''}
-      ${eq.notes ? `<div class="eq-notes">${esc(eq.notes)}</div>` : ''}
-      ${quickButtons}
-    </article>
-  `;
+    `;
+    return;
+  }
+
+  // Pending view: earliest journey dates first (overdue/today at top!). All dates view: newest dates first.
+  $('datewiseAgenda').innerHTML = renderDatewiseGroups(list, { ascending: homeMode === 'pending' });
+}
+
+function renderLedger() {
+  const q = ledgerQuery.trim().toLowerCase();
+  const now = new Date();
+  const monthPrefix = todayIso().slice(0, 7);
+  const yearPrefix = todayIso().slice(0, 4);
+  const ninetyDaysAgo = new Date(now.getTime() - 90 * 86400000).toISOString().slice(0, 10);
+
+  $('ledgerDateClear').classList.toggle('hidden', !ledgerExactDate);
+
+  const filtered = state.eqs.filter((e) => {
+    if (ledgerFilterStatus !== 'all' && e.status !== ledgerFilterStatus) return false;
+    const refDate = (e.journeyDate || e.createdAt || '').slice(0, 10);
+    if (ledgerExactDate && refDate !== ledgerExactDate) return false;
+    if (!ledgerExactDate) {
+      if (ledgerFilterPeriod === 'month' && !refDate.startsWith(monthPrefix)) return false;
+      if (ledgerFilterPeriod === 'year' && !refDate.startsWith(yearPrefix)) return false;
+      if (ledgerFilterPeriod === '90d' && refDate < ninetyDaysAgo) return false;
+    }
+    if (q) {
+      const c = getContactById(e.contactId);
+      const hay = [
+        e.pnr, e.trainNo, e.route, e.passengerName, e.channel, e.helpedBy, e.notes, e.journeyDate, e.liveStatus,
+        c?.name, c?.designation, c?.org, c?.city, ...(c?.domains || [])
+      ].join(' ').toLowerCase();
+      if (!q.split(/\s+/).every((tok) => hay.includes(tok))) return false;
+    }
+    return true;
+  });
+
+  const doneCount = filtered.filter((e) => e.status === 'done' || e.status === 'partial').length;
+  $('ledgerSummaryLine').textContent = `${filtered.length} EQ${filtered.length === 1 ? '' : 's'} · ${doneCount} done`;
+
+  if (!filtered.length) {
+    $('ledgerList').innerHTML = `
+      <div class="empty-state">
+        <h3>No matching EQs</h3>
+        <p>Try clearing filters or tap <strong>+</strong> to log an EQ.</p>
+      </div>
+    `;
+    return;
+  }
+
+  $('ledgerList').innerHTML = renderDatewiseGroups(filtered, { ascending: false });
 }
 
 function renderPersonCard(contact, stats = null) {
   const s = stats || getContactStats(contact.id);
   const roleParts = [contact.designation, contact.org, contact.city].filter(Boolean).join(' · ');
   const phoneDigits = (contact.phone || '').replace(/\D/g, '');
-  const domainsHtml = (contact.domains || [])
-    .map((d) => `<span class="domain-tag">${esc(d)}</span>`)
-    .join('');
-  const favorBadge = s.favorsTaken.length
-    ? `<span class="domain-tag favor-tag">🤝 Help taken: ${s.favorsTaken.length}</span>`
-    : '';
+  const domainsHtml = (contact.domains || []).map((d) => `<span class="domain-tag">${esc(d)}</span>`).join('');
+  const favorBadge = s.favorsTaken.length ? `<span class="domain-tag favor-tag">🤝 Help taken: ${s.favorsTaken.length}</span>` : '';
 
   return `
     <article class="person-card" data-open-profile="${esc(contact.id)}">
@@ -317,247 +707,34 @@ function renderPersonCard(contact, stats = null) {
       </div>
       ${(domainsHtml || favorBadge) ? `<div class="domain-tags">${domainsHtml}${favorBadge}</div>` : ''}
       <div class="person-quick-bar">
-        ${phoneDigits ? `<a class="act-btn" href="tel:${esc(phoneDigits)}" data-stop-prop="1">📞 Call</a>` : ''}
+        ${phoneDigits ? `<button class="act-btn" data-ext-url="tel:${esc(phoneDigits)}" data-stop-prop="1">📞 Call</button>` : ''}
         ${
           phoneDigits
-            ? `<a class="act-btn wa" href="https://wa.me/${esc(phoneDigits.length === 10 ? '91' + phoneDigits : phoneDigits)}" target="_blank" rel="noopener" data-stop-prop="1">💬 WA</a>`
+            ? `<button class="act-btn wa" data-ext-url="https://wa.me/${esc(phoneDigits.length === 10 ? '91' + phoneDigits : phoneDigits)}" data-stop-prop="1">💬 WA</button>`
             : ''
         }
         <button class="act-btn" data-quick-eq-for="${esc(contact.id)}" data-stop-prop="1">+ EQ</button>
-        <button class="act-btn" data-log-favor="${esc(contact.id)}" data-stop-prop="1">🤝 Help Taken</button>
+        <button class="act-btn" data-log-favor="${esc(contact.id)}" data-stop-prop="1">🤝 Help</button>
       </div>
     </article>
   `;
 }
 
-function renderHome() {
-  renderBanners();
-
-  const totalRec = state.eqs.length;
-  const totalDone = state.eqs.filter((e) => e.status === 'done').length;
-  const totalPartial = state.eqs.filter((e) => e.status === 'partial').length;
-  const totalPending = state.eqs.filter((e) => e.status === 'recommended').length;
-  const totalNotDone = state.eqs.filter((e) => e.status === 'not_done').length;
-  const resolved = totalDone + totalPartial + totalNotDone;
-  const successPct = resolved ? Math.round(((totalDone + totalPartial) / resolved) * 100) : 0;
-
-  const thisMonthPrefix = todayIso().slice(0, 7);
-  const monthEqs = state.eqs.filter((e) => (e.journeyDate || e.createdAt || '').startsWith(thisMonthPrefix));
-  const monthDone = monthEqs.filter((e) => e.status === 'done' || e.status === 'partial').length;
-
-  $('kpiGrid').innerHTML = `
-    <div class="kpi-card highlight">
-      <div class="kpi-label">EQs Recommended</div>
-      <div class="kpi-value">${totalRec}</div>
-      <div class="kpi-sub">${monthEqs.length} this month</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">EQs Done</div>
-      <div class="kpi-value" style="color:var(--done-text);">${totalDone + totalPartial}</div>
-      <div class="kpi-sub">${resolved ? `${successPct}% success · ${monthDone} this mo` : 'No resolved yet'}</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Pending Charting</div>
-      <div class="kpi-value" style="color:var(--pending-text);">${totalPending}</div>
-      <div class="kpi-sub">${totalPending ? 'Tap Done / Not Done below' : 'All caught up'}</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">People Obliged</div>
-      <div class="kpi-value">${state.contacts.length}</div>
-      <div class="kpi-sub">${state.favorsTaken.length} favors taken back</div>
-    </div>
-  `;
-
-  // Pending badge
-  $('pendingCountPill').textContent = String(totalPending);
-  const navBadge = $('navPendingBadge');
-  navBadge.textContent = String(totalPending);
-  navBadge.classList.toggle('visible', totalPending > 0);
-
-  // Pending queue sorted by earliest journey date first
-  const pendingList = state.eqs
-    .filter((e) => e.status === 'recommended')
-    .sort((a, b) => (a.journeyDate || '9999').localeCompare(b.journeyDate || '9999'));
-
-  if (!pendingList.length) {
-    if (!state.eqs.length) {
-      $('pendingQueue').innerHTML = `
-        <div class="empty-state">
-          <h3>Welcome to RailEQ</h3>
-          <p>Tap the gold <strong>+</strong> button below to paste a WhatsApp EQ request, or load realistic demo data to explore.</p>
-          <div class="btn-row" style="max-width:340px;margin:0 auto;">
-            <button class="primary-btn gold" id="emptyAddFirstBtn">+ Log First EQ</button>
-            <button class="secondary-btn" id="emptyLoadSampleBtn">Try Demo Data</button>
-          </div>
-        </div>
-      `;
-      $('emptyAddFirstBtn')?.addEventListener('click', () => openEQModal());
-      $('emptyLoadSampleBtn')?.addEventListener('click', handleLoadSampleData);
-    } else {
-      $('pendingQueue').innerHTML = `
-        <div class="panel-card muted" style="text-align:center;padding:18px;">
-          ✓ No pending EQs awaiting chart confirmation.
-        </div>
-      `;
-    }
-  } else {
-    $('pendingQueue').innerHTML = pendingList
-      .slice(0, 6)
-      .map((e) => renderEQCard(e, { showQuickResolve: true }))
-      .join('');
-  }
-
-  // Top goodwill contacts
-  const ranked = state.contacts
-    .map((c) => ({ contact: c, stats: getContactStats(c.id) }))
-    .filter((x) => x.stats.recommended > 0)
-    .sort((a, b) => b.stats.effectiveDone - a.stats.effectiveDone || b.stats.recommended - a.stats.recommended)
-    .slice(0, 4);
-
-  if (!ranked.length) {
-    $('topContactsList').innerHTML = `
-      <div class="panel-card muted" style="text-align:center;padding:16px;">
-        People you oblige will automatically rank here by goodwill.
-      </div>
-    `;
-  } else {
-    $('topContactsList').innerHTML = ranked.map((x) => renderPersonCard(x.contact, x.stats)).join('');
-  }
-
-  // Channel breakdown
-  const channelCounts = new Map();
-  for (const e of state.eqs) {
-    const ch = e.channel || 'Own Division';
-    if (!channelCounts.has(ch)) channelCounts.set(ch, { rec: 0, done: 0 });
-    const entry = channelCounts.get(ch);
-    entry.rec++;
-    if (e.status === 'done' || e.status === 'partial') entry.done++;
-  }
-  const chArr = [...channelCounts.entries()].sort((a, b) => b[1].rec - a[1].rec);
-  const maxCh = chArr[0]?.[1].rec || 1;
-  $('channelBreakdown').innerHTML = chArr.length
-    ? chArr
-        .map(
-          ([ch, v]) => `
-        <div class="bar-row">
-          <div class="bar-label" title="${esc(ch)}">${esc(ch)}</div>
-          <div class="bar-track"><div class="bar-fill" style="width:${Math.round((v.rec / maxCh) * 100)}%"></div></div>
-          <div class="bar-val">${v.done}/${v.rec}</div>
-        </div>`
-        )
-        .join('')
-    : '<div class="muted" style="text-align:center;">No channel data yet.</div>';
-}
-
-function renderHomeQuickSearch() {
-  const q = $('homeQuickSearch').value.trim().toLowerCase();
-  $('homeSearchClear').classList.toggle('visible', q.length > 0);
-  const box = $('homeQuickResults');
-  if (!q) {
-    box.classList.add('hidden');
-    box.innerHTML = '';
-    return;
-  }
-
-  const matches = state.contacts
-    .filter((c) => {
-      const hay = [c.name, c.designation, c.org, c.city, c.phone, c.notes, ...(c.domains || [])]
-        .join(' ')
-        .toLowerCase();
-      return q.split(/\s+/).every((tok) => hay.includes(tok));
-    })
-    .map((c) => ({ contact: c, stats: getContactStats(c.id) }))
-    .sort((a, b) => b.stats.effectiveDone - a.stats.effectiveDone);
-
-  box.classList.remove('hidden');
-  if (!matches.length) {
-    box.innerHTML = `<div class="panel-card muted">No contacts matched "<strong>${esc(q)}</strong>".</div>`;
-    return;
-  }
-  box.innerHTML = matches.slice(0, 5).map((x) => renderPersonCard(x.contact, x.stats)).join('');
-}
-
-function renderLedger() {
-  // Populate channel select once keeping selection
-  const chSelect = $('ledgerChannelFilter');
-  const existingVal = ledgerFilterChannel;
-  const channels = [...new Set([...DEFAULT_CHANNELS, ...state.eqs.map((e) => e.channel).filter(Boolean)])];
-  chSelect.innerHTML =
-    '<option value="all">All Channels</option>' +
-    channels.map((ch) => `<option value="${esc(ch)}">${esc(ch)}</option>`).join('');
-  chSelect.value = existingVal;
-
-  const q = ledgerQuery.trim().toLowerCase();
-  const now = new Date();
-  const monthPrefix = todayIso().slice(0, 7);
-  const yearPrefix = todayIso().slice(0, 4);
-  const ninetyDaysAgo = new Date(now.getTime() - 90 * 86400000).toISOString().slice(0, 10);
-
-  const filtered = state.eqs
-    .filter((e) => {
-      if (ledgerFilterStatus !== 'all' && e.status !== ledgerFilterStatus) return false;
-      if (ledgerFilterChannel !== 'all' && (e.channel || 'Own Division') !== ledgerFilterChannel) return false;
-
-      const refDate = (e.journeyDate || e.createdAt || '').slice(0, 10);
-      if (ledgerFilterPeriod === 'month' && !refDate.startsWith(monthPrefix)) return false;
-      if (ledgerFilterPeriod === 'year' && !refDate.startsWith(yearPrefix)) return false;
-      if (ledgerFilterPeriod === '90d' && refDate < ninetyDaysAgo) return false;
-
-      if (q) {
-        const c = getContactById(e.contactId);
-        const hay = [
-          e.pnr,
-          e.trainNo,
-          e.route,
-          e.passengerName,
-          e.channel,
-          e.helpedBy,
-          e.notes,
-          e.journeyDate,
-          c?.name,
-          c?.designation,
-          c?.org,
-          c?.city,
-          ...(c?.domains || [])
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!q.split(/\s+/).every((tok) => hay.includes(tok))) return false;
-      }
-      return true;
-    })
-    .sort((a, b) => (b.journeyDate || b.createdAt || '').localeCompare(a.journeyDate || a.createdAt || ''));
-
-  const doneCount = filtered.filter((e) => e.status === 'done' || e.status === 'partial').length;
-  $('ledgerSummaryLine').textContent = `Showing ${filtered.length} EQ${filtered.length === 1 ? '' : 's'} · ${doneCount} done`;
-
-  if (!filtered.length) {
-    $('ledgerList').innerHTML = `
-      <div class="empty-state">
-        <h3>No matching EQs</h3>
-        <p>Adjust your filters or tap <strong>+</strong> to log a new EQ request.</p>
-      </div>
-    `;
-    return;
-  }
-
-  $('ledgerList').innerHTML = filtered.map((e) => renderEQCard(e)).join('');
-}
-
 function renderPeople() {
-  // Domain filter chips
   const usedDomains = new Set();
   state.contacts.forEach((c) => (c.domains || []).forEach((d) => usedDomains.add(d)));
-  const chipList = ['all', ...DEFAULT_DOMAINS.filter((d) => usedDomains.has(d) || ['Medical / Hospital', 'Police (IPS)', 'Civil Admin (IAS)', 'Railways', 'Judiciary / Legal'].includes(d)), ...[...usedDomains].filter((d) => !DEFAULT_DOMAINS.includes(d))];
-  const uniqueChips = [...new Set(chipList)];
+  const uniqueChips = [
+    ...new Set([
+      'all',
+      ...DEFAULT_DOMAINS.filter(
+        (d) => usedDomains.has(d) || ['Medical / Hospital', 'Police (IPS)', 'Civil Admin (IAS)', 'Railways', 'Judiciary / Legal'].includes(d)
+      ),
+      ...[...usedDomains].filter((d) => !DEFAULT_DOMAINS.includes(d))
+    ])
+  ];
 
   $('domainChips').innerHTML = uniqueChips
-    .map(
-      (d) =>
-        `<button class="chip ${peopleDomainFilter === d ? 'active' : ''}" data-domain="${esc(d)}">${
-          d === 'all' ? 'All Domains' : esc(d)
-        }</button>`
-    )
+    .map((d) => `<button class="chip ${peopleDomainFilter === d ? 'active' : ''}" data-domain="${esc(d)}">${d === 'all' ? 'All Domains' : esc(d)}</button>`)
     .join('');
 
   const q = peopleQuery.trim().toLowerCase();
@@ -565,9 +742,7 @@ function renderPeople() {
     .filter((c) => {
       if (peopleDomainFilter !== 'all' && !(c.domains || []).includes(peopleDomainFilter)) return false;
       if (q) {
-        const hay = [c.name, c.designation, c.org, c.city, c.phone, c.notes, ...(c.domains || [])]
-          .join(' ')
-          .toLowerCase();
+        const hay = [c.name, c.designation, c.org, c.city, c.phone, c.notes, ...(c.domains || [])].join(' ').toLowerCase();
         if (!q.split(/\s+/).every((tok) => hay.includes(tok))) return false;
       }
       return true;
@@ -576,27 +751,20 @@ function renderPeople() {
 
   rows.sort((a, b) => {
     switch (peopleSort) {
-      case 'rec_desc':
-        return b.stats.recommended - a.stats.recommended || b.stats.effectiveDone - a.stats.effectiveDone;
-      case 'recent':
-        return (b.stats.lastDate || '').localeCompare(a.stats.lastDate || '');
-      case 'net_goodwill':
-        return b.stats.netGoodwill - a.stats.netGoodwill || b.stats.effectiveDone - a.stats.effectiveDone;
-      case 'name_asc':
-        return (a.contact.name || '').localeCompare(b.contact.name || '');
-      case 'done_desc':
-      default:
-        return b.stats.effectiveDone - a.stats.effectiveDone || b.stats.recommended - a.stats.recommended;
+      case 'rec_desc': return b.stats.recommended - a.stats.recommended || b.stats.effectiveDone - a.stats.effectiveDone;
+      case 'recent': return (b.stats.lastDate || '').localeCompare(a.stats.lastDate || '');
+      case 'net_goodwill': return b.stats.netGoodwill - a.stats.netGoodwill || b.stats.effectiveDone - a.stats.effectiveDone;
+      case 'name_asc': return (a.contact.name || '').localeCompare(b.contact.name || '');
+      default: return b.stats.effectiveDone - a.stats.effectiveDone || b.stats.recommended - a.stats.recommended;
     }
   });
 
   $('peopleSummaryLine').textContent = `${rows.length} contact${rows.length === 1 ? '' : 's'} in your Goodwill Bank`;
-
   if (!rows.length) {
     $('peopleList').innerHTML = `
       <div class="empty-state">
         <h3>No contacts found</h3>
-        <p>Add someone directly or log an EQ — contacts are built automatically.</p>
+        <p>Add someone directly or log an EQ — contacts are saved automatically.</p>
         <button class="primary-btn" id="emptyAddPersonBtn">+ Add Person</button>
       </div>
     `;
@@ -619,7 +787,7 @@ function renderStats() {
 
   $('statsKpiGrid').innerHTML = `
     <div class="kpi-card highlight">
-      <div class="kpi-label">Overall Success Rate</div>
+      <div class="kpi-label">Success Rate</div>
       <div class="kpi-value">${rate}%</div>
       <div class="kpi-sub">${done} full + ${partial} partial / ${resolved} resolved</div>
     </div>
@@ -630,7 +798,7 @@ function renderStats() {
     </div>
   `;
 
-  // Monthly chart (last 6 months with data)
+  // Monthly chart
   const monthMap = new Map();
   for (const e of state.eqs) {
     const key = (e.journeyDate || e.createdAt || '').slice(0, 7);
@@ -642,31 +810,38 @@ function renderStats() {
   }
   const months = [...monthMap.entries()].sort((a, b) => b[0].localeCompare(a[0])).slice(0, 6);
   const maxM = Math.max(...months.map((m) => m[1].rec), 1);
-
   $('monthlyChart').innerHTML = months.length
     ? months
         .map(([ym, v]) => {
           const [y, mo] = ym.split('-');
-          const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString('en-IN', {
-            month: 'short',
-            year: 'numeric'
-          });
-          return `
-            <div class="bar-row">
-              <div class="bar-label">${esc(label)}</div>
-              <div class="bar-track"><div class="bar-fill" style="width:${Math.round((v.rec / maxM) * 100)}%"></div></div>
-              <div class="bar-val">${v.done}/${v.rec}</div>
-            </div>`;
+          const label = new Date(Number(y), Number(mo) - 1, 1).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+          return `<div class="bar-row"><div class="bar-label">${esc(label)}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.round((v.rec / maxM) * 100)}%"></div></div><div class="bar-val">${v.done}/${v.rec}</div></div>`;
         })
         .join('')
-    : '<div class="muted" style="text-align:center;">Log EQs to see monthly trends.</div>';
+    : '<div class="muted" style="text-align:center;">No monthly data yet.</div>';
+
+  // Channel breakdown
+  const channelCounts = new Map();
+  for (const e of state.eqs) {
+    const ch = e.channel || 'Own Division';
+    if (!channelCounts.has(ch)) channelCounts.set(ch, { rec: 0, done: 0 });
+    const entry = channelCounts.get(ch);
+    entry.rec++;
+    if (e.status === 'done' || e.status === 'partial') entry.done++;
+  }
+  const chArr = [...channelCounts.entries()].sort((a, b) => b[1].rec - a[1].rec);
+  const maxCh = chArr[0]?.[1].rec || 1;
+  $('channelBreakdown').innerHTML = chArr.length
+    ? chArr
+        .map(([ch, v]) => `<div class="bar-row"><div class="bar-label" title="${esc(ch)}">${esc(ch)}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.round((v.rec / maxCh) * 100)}%"></div></div><div class="bar-val">${v.done}/${v.rec}</div></div>`)
+        .join('')
+    : '<div class="muted" style="text-align:center;">No channel data yet.</div>';
 
   // Goodwill by domain
   const domMap = new Map();
   for (const c of state.contacts) {
     const s = getContactStats(c.id);
-    const doms = (c.domains && c.domains.length) ? c.domains : ['Untagged'];
-    for (const d of doms) {
+    for (const d of (c.domains && c.domains.length ? c.domains : ['Untagged'])) {
       if (!domMap.has(d)) domMap.set(d, { people: 0, done: 0 });
       const entry = domMap.get(d);
       entry.people++;
@@ -675,21 +850,13 @@ function renderStats() {
   }
   const domArr = [...domMap.entries()].sort((a, b) => b[1].done - a[1].done || b[1].people - a[1].people);
   const maxDom = Math.max(...domArr.map((d) => d[1].done), 1);
-
   $('domainChart').innerHTML = domArr.length
     ? domArr
-        .map(
-          ([d, v]) => `
-        <div class="bar-row">
-          <div class="bar-label" title="${esc(d)}">${esc(d)}</div>
-          <div class="bar-track"><div class="bar-fill" style="width:${v.done ? Math.round((v.done / maxDom) * 100) : 0}%;${v.done ? '' : 'min-width:0;'}"></div></div>
-          <div class="bar-val">${v.done} EQ · ${v.people}p</div>
-        </div>`
-        )
+        .map(([d, v]) => `<div class="bar-row"><div class="bar-label" title="${esc(d)}">${esc(d)}</div><div class="bar-track"><div class="bar-fill" style="width:${v.done ? Math.round((v.done / maxDom) * 100) : 0}%;${v.done ? '' : 'min-width:0;'}"></div></div><div class="bar-val">${v.done} EQ · ${v.people}p</div></div>`)
         .join('')
-    : '<div class="muted" style="text-align:center;">Tag contacts with help domains to view your network reach.</div>';
+    : '<div class="muted" style="text-align:center;">Tag contacts to view domain reach.</div>';
 
-  // Cross-zone colleagues who helped you
+  // Cross-zone colleagues
   const colMap = new Map();
   for (const e of state.eqs) {
     const helper = (e.helpedBy || '').trim();
@@ -702,30 +869,18 @@ function renderStats() {
   const colArr = [...colMap.entries()].sort((a, b) => b[1].total - a[1].total);
   $('colleaguesList').innerHTML = colArr.length
     ? colArr
-        .map(
-          ([name, v]) => `
-        <div class="bar-row" style="margin-bottom:6px;">
-          <div class="bar-label" style="width:auto;flex:1;"><strong>${esc(name)}</strong></div>
-          <div class="bar-val" style="width:auto;">${v.done}/${v.total} cleared</div>
-        </div>`
-        )
+        .map(([name, v]) => `<div class="bar-row"><div class="bar-label" style="width:auto;flex:1;"><strong>${esc(name)}</strong></div><div class="bar-val" style="width:auto;">${v.done}/${v.total} cleared</div></div>`)
         .join('')
-    : '<div class="muted" style="text-align:center;">When you log an EQ via another zone/colleague, their name appears here so you remember who helped you.</div>';
+    : '<div class="muted" style="text-align:center;">Colleagues who clear your cross-zone EQs appear here.</div>';
 }
 
 function renderAll() {
   applyHeader();
-  if (activeTab === 'home') {
-    renderHome();
-    renderHomeQuickSearch();
-  } else if (activeTab === 'ledger') {
-    renderLedger();
-  } else if (activeTab === 'people') {
-    renderPeople();
-  } else if (activeTab === 'stats') {
-    renderStats();
-  }
-  // Always keep pending nav badge updated
+  if (activeTab === 'home') renderHome();
+  else if (activeTab === 'ledger') renderLedger();
+  else if (activeTab === 'people') renderPeople();
+  else if (activeTab === 'stats') renderStats();
+
   const pendingCount = state.eqs.filter((e) => e.status === 'recommended').length;
   const navBadge = $('navPendingBadge');
   navBadge.textContent = String(pendingCount);
@@ -735,12 +890,8 @@ function renderAll() {
 /* ==================== EQ MODAL & SMART PARSER ==================== */
 
 function renderDomainPicker(containerId, selectedSet) {
-  const container = $(containerId);
-  container.innerHTML = allDomains()
-    .map(
-      (d) =>
-        `<button type="button" class="domain-opt ${selectedSet.has(d) ? 'selected' : ''}" data-pick-domain="${esc(d)}">${esc(d)}</button>`
-    )
+  $(containerId).innerHTML = allDomains()
+    .map((d) => `<button type="button" class="domain-opt ${selectedSet.has(d) ? 'selected' : ''}" data-pick-domain="${esc(d)}">${esc(d)}</button>`)
     .join('');
 }
 
@@ -823,43 +974,18 @@ function runSmartParse(rawText) {
   const parsed = parseWhatsAppEQ(rawText, state.contacts);
   const foundLabels = [];
 
-  if (parsed.pnr) {
-    $('eqPnr').value = parsed.pnr;
-    foundLabels.push(`PNR ${parsed.pnr}`);
-  }
-  if (parsed.trainNo) {
-    $('eqTrainNo').value = parsed.trainNo;
-    foundLabels.push(`Train ${parsed.trainNo}`);
-  }
-  if (parsed.journeyDate) {
-    $('eqJourneyDate').value = parsed.journeyDate;
-    foundLabels.push(formatDateShort(parsed.journeyDate));
-  }
-  if (parsed.travelClass) {
-    $('eqClass').value = parsed.travelClass;
-    foundLabels.push(parsed.travelClass);
-  }
-  if (parsed.paxCount && parsed.paxCount > 1) {
-    $('eqPax').value = parsed.paxCount;
-    foundLabels.push(`${parsed.paxCount} pax`);
-  }
-  if (parsed.route) {
-    $('eqRoute').value = parsed.route;
-    foundLabels.push(parsed.route);
-  }
-  if (parsed.passengerName) {
-    $('eqPassenger').value = parsed.passengerName;
-  }
+  if (parsed.pnr) { $('eqPnr').value = parsed.pnr; foundLabels.push(`PNR ${parsed.pnr}`); }
+  if (parsed.trainNo) { $('eqTrainNo').value = parsed.trainNo; foundLabels.push(`Train ${parsed.trainNo}`); }
+  if (parsed.journeyDate) { $('eqJourneyDate').value = parsed.journeyDate; foundLabels.push(formatDateShort(parsed.journeyDate)); }
+  if (parsed.travelClass) { $('eqClass').value = parsed.travelClass; foundLabels.push(parsed.travelClass); }
+  if (parsed.paxCount && parsed.paxCount > 1) { $('eqPax').value = parsed.paxCount; foundLabels.push(`${parsed.paxCount} pax`); }
+  if (parsed.route) { $('eqRoute').value = parsed.route; foundLabels.push(parsed.route); }
+  if (parsed.passengerName) $('eqPassenger').value = parsed.passengerName;
   if (parsed.channel) {
     const mapped = parsed.channel === 'Via Colleague' ? 'Via Colleague (Other Zone)' : parsed.channel;
-    if (DEFAULT_CHANNELS.includes(mapped)) {
-      $('eqChannel').value = mapped;
-      toggleHelpedByField();
-    }
+    if (DEFAULT_CHANNELS.includes(mapped)) { $('eqChannel').value = mapped; toggleHelpedByField(); }
   }
-  if (parsed.phone && !$('inlinePhone').value) {
-    $('inlinePhone').value = parsed.phone;
-  }
+  if (parsed.phone && !$('inlinePhone').value) $('inlinePhone').value = parsed.phone;
   if (parsed.matchedContact && !$('eqContactId').value) {
     $('eqContactId').value = parsed.matchedContact.id;
     $('eqContactSearch').value = parsed.matchedContact.name;
@@ -868,51 +994,27 @@ function runSmartParse(rawText) {
 
   $('parseStatus').textContent = foundLabels.length
     ? `✓ Auto-filled: ${foundLabels.join(' · ')}`
-    : rawText.trim()
-      ? 'No standard PNR/Train pattern detected — fill manually below.'
-      : '';
+    : rawText.trim() ? 'No standard PNR/Train pattern detected — fill manually below.' : '';
 }
 
 function renderContactAutocomplete() {
   const q = $('eqContactSearch').value.trim();
   const qLower = q.toLowerCase();
   const list = $('contactAutocomplete');
-
   const matches = state.contacts
-    .filter((c) => {
-      if (!qLower) return true;
-      return [c.name, c.designation, c.org, c.city, ...(c.domains || [])]
-        .join(' ')
-        .toLowerCase()
-        .includes(qLower);
-    })
+    .filter((c) => !qLower || [c.name, c.designation, c.org, c.city, ...(c.domains || [])].join(' ').toLowerCase().includes(qLower))
     .slice(0, 6);
-
   const exactMatch = state.contacts.some((c) => c.name.toLowerCase() === qLower);
 
   let html = matches
-    .map(
-      (c) => `
-      <button type="button" class="ac-item" data-pick-contact="${esc(c.id)}">
-        <span class="ac-item-title">${esc(c.name)}</span>
-        <span class="ac-item-sub">${esc([c.designation, c.org, c.city].filter(Boolean).join(' · ') || 'Existing contact')}</span>
-      </button>`
-    )
+    .map((c) => `<button type="button" class="ac-item" data-pick-contact="${esc(c.id)}"><span class="ac-item-title">${esc(c.name)}</span><span class="ac-item-sub">${esc([c.designation, c.org, c.city].filter(Boolean).join(' · ') || 'Existing contact')}</span></button>`)
     .join('');
 
   if (q && !exactMatch) {
-    html += `
-      <button type="button" class="ac-item create-new" data-create-inline="${esc(q)}">
-        + Add "${esc(q)}" as a new person
-      </button>
-    `;
+    html += `<button type="button" class="ac-item create-new" data-create-inline="${esc(q)}">+ Add "${esc(q)}" as a new person</button>`;
   }
 
-  if (!html) {
-    list.classList.remove('open');
-    return;
-  }
-
+  if (!html) { list.classList.remove('open'); return; }
   list.innerHTML = html;
   list.classList.add('open');
 }
@@ -920,16 +1022,11 @@ function renderContactAutocomplete() {
 async function handleSaveEQ(e) {
   e.preventDefault();
   const nameInput = $('eqContactSearch').value.trim();
-  if (!nameInput) {
-    showToast('Please enter the Obliged Person name');
-    $('eqContactSearch').focus();
-    return;
-  }
+  if (!nameInput) { showToast('Enter the Obliged Person name'); $('eqContactSearch').focus(); return; }
 
   let contactId = $('eqContactId').value.trim();
   let contact = contactId ? getContactById(contactId) : null;
 
-  // If typed name doesn't match selected contact, try exact match or create new person automatically
   if (!contact || contact.name.toLowerCase() !== nameInput.toLowerCase()) {
     const existingByName = state.contacts.find((c) => c.name.toLowerCase() === nameInput.toLowerCase());
     if (existingByName) {
@@ -971,16 +1068,10 @@ async function handleSaveEQ(e) {
 
   if (eqId) {
     const idx = state.eqs.findIndex((x) => x.id === eqId);
-    if (idx !== -1) {
-      state.eqs[idx] = { ...state.eqs[idx], ...payload, updatedAt: new Date().toISOString() };
-    }
+    if (idx !== -1) state.eqs[idx] = { ...state.eqs[idx], ...payload, updatedAt: new Date().toISOString() };
     showToast('EQ updated');
   } else {
-    state.eqs.unshift({
-      id: uid('eq'),
-      ...payload,
-      createdAt: new Date().toISOString()
-    });
+    state.eqs.unshift({ id: uid('eq'), ...payload, createdAt: new Date().toISOString() });
     showToast(`Logged EQ for ${contact.name}`);
   }
 
@@ -996,15 +1087,14 @@ async function handleQuickResolveEQ(eqId, newStatus) {
   eq.updatedAt = new Date().toISOString();
   await persist();
   renderAll();
-  const label = STATUS_META[newStatus]?.label || newStatus;
-  showToast(`Marked as ${label}`);
+  showToast(`Marked as ${STATUS_META[newStatus]?.label || newStatus}`);
 }
 
 /* ==================== PERSON & PROFILE MODALS ==================== */
 
 function openPersonModal(personId = '') {
   const existing = personId ? getContactById(personId) : null;
-  $('personModalTitle').textContent = existing ? 'Edit Person' : 'Add Person to Goodwill Bank';
+  $('personModalTitle').textContent = existing ? 'Edit Person' : 'Add Person';
   $('deletePersonBtn').classList.toggle('hidden', !existing);
   $('personId').value = existing ? existing.id : '';
   $('personName').value = existing ? existing.name : '';
@@ -1022,11 +1112,7 @@ function openPersonModal(personId = '') {
 async function handleSavePerson(e) {
   e.preventDefault();
   const name = $('personName').value.trim();
-  if (!name) {
-    showToast('Please enter a name');
-    $('personName').focus();
-    return;
-  }
+  if (!name) { showToast('Enter a name'); $('personName').focus(); return; }
   const id = $('personId').value.trim();
   const data = {
     name,
@@ -1042,18 +1128,11 @@ async function handleSavePerson(e) {
     const idx = state.contacts.findIndex((c) => c.id === id);
     if (idx !== -1) {
       state.contacts[idx] = { ...state.contacts[idx], ...data, updatedAt: new Date().toISOString() };
-      // Update name snapshot on linked EQs
-      state.eqs.forEach((eq) => {
-        if (eq.contactId === id) eq.contactNameSnapshot = name;
-      });
+      state.eqs.forEach((eq) => { if (eq.contactId === id) eq.contactNameSnapshot = name; });
     }
     showToast('Contact updated');
   } else {
-    state.contacts.unshift({
-      id: uid('ct'),
-      ...data,
-      createdAt: new Date().toISOString()
-    });
+    state.contacts.unshift({ id: uid('ct'), ...data, createdAt: new Date().toISOString() });
     showToast(`Added ${name}`);
   }
 
@@ -1070,102 +1149,69 @@ function openProfileModal(contactId) {
   const phoneDigits = (c.phone || '').replace(/\D/g, '');
 
   const eqHistoryHtml = s.eqs.length
-    ? s.eqs
-        .sort((a, b) => (b.journeyDate || b.createdAt || '').localeCompare(a.journeyDate || a.createdAt || ''))
-        .map((eq) => renderEQCard(eq))
-        .join('')
+    ? renderDatewiseGroups(s.eqs, { ascending: false })
     : '<div class="muted">No EQs logged for this person yet.</div>';
 
   const favorsHtml = s.favorsTaken.length
     ? s.favorsTaken
         .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
-        .map(
-          (f) => `
-        <div class="panel-card" style="padding:10px 12px;">
-          <div style="display:flex;justify-content:space-between;gap:8px;">
-            <strong>${esc(f.summary)}</strong>
-            <span class="muted" style="font-size:12px;">${esc(formatDateShort(f.date))}</span>
-          </div>
-          ${f.notes ? `<div class="muted" style="margin-top:4px;">${esc(f.notes)}</div>` : ''}
-          <div style="margin-top:6px;text-align:right;">
-            <button class="muted" style="font-size:12px;color:var(--notdone-text);font-weight:700;" data-delete-favor="${esc(f.id)}" data-profile-id="${esc(c.id)}">Remove</button>
-          </div>
-        </div>`
-        )
+        .map((f) => `
+          <div class="panel-card" style="padding:10px 12px;">
+            <div style="display:flex;justify-content:space-between;gap:8px;">
+              <strong>${esc(f.summary)}</strong>
+              <span class="muted" style="font-size:12px;">${esc(formatDateShort(f.date))}</span>
+            </div>
+            ${f.notes ? `<div class="muted" style="margin-top:4px;">${esc(f.notes)}</div>` : ''}
+            <div style="margin-top:6px;text-align:right;">
+              <button class="muted" style="font-size:12px;color:var(--notdone-text);font-weight:700;" data-delete-favor="${esc(f.id)}" data-profile-id="${esc(c.id)}">Remove</button>
+            </div>
+          </div>`)
         .join('')
     : '<div class="muted">No favors taken back logged yet.</div>';
 
   $('profileBody').innerHTML = `
     <div class="profile-hero">
-      <div class="person-avatar" style="width:52px;height:52px;font-size:18px;">${esc(getInitials(c.name))}</div>
+      <div class="person-avatar" style="width:50px;height:50px;font-size:17px;">${esc(getInitials(c.name))}</div>
       <div style="flex:1;min-width:0;">
-        <div style="font-size:18px;font-weight:800;">${esc(c.name)}</div>
+        <div style="font-size:17px;font-weight:800;">${esc(c.name)}</div>
         ${roleParts ? `<div class="muted">${esc(roleParts)}</div>` : ''}
-        ${c.phone ? `<div class="muted" style="font-size:12.5px;">📞 ${esc(c.phone)}</div>` : ''}
+        ${c.phone ? `<div class="muted" style="font-size:12px;">📞 ${esc(c.phone)}</div>` : ''}
       </div>
     </div>
 
-    ${
-      (c.domains || []).length
-        ? `<div class="domain-tags" style="margin-bottom:14px;">${c.domains
-            .map((d) => `<span class="domain-tag">${esc(d)}</span>`)
-            .join('')}</div>`
-        : ''
-    }
+    ${(c.domains || []).length ? `<div class="domain-tags" style="margin-bottom:13px;">${c.domains.map((d) => `<span class="domain-tag">${esc(d)}</span>`).join('')}</div>` : ''}
 
     <div class="profile-stats">
-      <div class="mini-stat">
-        <div class="num">${s.recommended}</div>
-        <div class="lbl">EQs Rec.</div>
-      </div>
-      <div class="mini-stat">
-        <div class="num" style="color:var(--done-text);">${s.effectiveDone}</div>
-        <div class="lbl">EQs Done</div>
-      </div>
-      <div class="mini-stat">
-        <div class="num" style="color:var(--partial-text);">${s.favorsTaken.length}</div>
-        <div class="lbl">Help Taken</div>
-      </div>
+      <div class="mini-stat"><div class="num">${s.recommended}</div><div class="lbl">EQs Rec.</div></div>
+      <div class="mini-stat"><div class="num" style="color:var(--done-text);">${s.effectiveDone}</div><div class="lbl">EQs Done</div></div>
+      <div class="mini-stat"><div class="num" style="color:var(--partial-text);">${s.favorsTaken.length}</div><div class="lbl">Help Taken</div></div>
     </div>
 
-    ${c.notes ? `<div class="eq-notes" style="margin-bottom:14px;">${esc(c.notes)}</div>` : ''}
+    ${c.notes ? `<div class="eq-notes" style="margin-bottom:13px;">${esc(c.notes)}</div>` : ''}
 
-    <div class="btn-row" style="margin-bottom:14px;">
-      ${phoneDigits ? `<a class="secondary-btn" href="tel:${esc(phoneDigits)}">📞 Call</a>` : ''}
-      ${
-        phoneDigits
-          ? `<a class="secondary-btn" href="https://wa.me/${esc(phoneDigits.length === 10 ? '91' + phoneDigits : phoneDigits)}" target="_blank" rel="noopener">💬 WhatsApp</a>`
-          : ''
-      }
+    <div class="btn-row" style="margin-bottom:10px;">
+      ${phoneDigits ? `<button class="secondary-btn" data-ext-url="tel:${esc(phoneDigits)}">📞 Call</button>` : ''}
+      ${phoneDigits ? `<button class="secondary-btn" data-ext-url="https://wa.me/${esc(phoneDigits.length === 10 ? '91' + phoneDigits : phoneDigits)}">💬 WhatsApp</button>` : ''}
       <button class="primary-btn" id="profileAddEqBtn">+ Log EQ</button>
     </div>
 
-    <div class="btn-row" style="margin-bottom:14px;">
-      <button class="secondary-btn" id="profileLogFavorBtn">🤝 Log Help Taken</button>
+    <div class="btn-row" style="margin-bottom:13px;">
+      <button class="secondary-btn" id="profileLogFavorBtn">🤝 Help Taken</button>
       <button class="secondary-btn" id="profileEditPersonBtn">✎ Edit Details</button>
     </div>
 
     <div class="divider"></div>
-    <h4 style="margin:0 0 10px;">Help Taken Back (${s.favorsTaken.length})</h4>
-    <div class="card-list" style="margin-bottom:16px;">${favorsHtml}</div>
+    <h4 style="margin:0 0 9px;">Help Taken Back (${s.favorsTaken.length})</h4>
+    <div class="card-list" style="margin-bottom:14px;">${favorsHtml}</div>
 
     <div class="divider"></div>
-    <h4 style="margin:0 0 10px;">EQ History (${s.eqs.length})</h4>
-    <div class="card-list">${eqHistoryHtml}</div>
+    <h4 style="margin:0 0 9px;">EQ History (${s.eqs.length})</h4>
+    <div class="datewise-list">${eqHistoryHtml}</div>
   `;
 
-  $('profileAddEqBtn').addEventListener('click', () => {
-    closeModal('profileModal');
-    openEQModal({ preselectContactId: c.id });
-  });
-  $('profileLogFavorBtn').addEventListener('click', () => {
-    closeModal('profileModal');
-    openFavorModal(c.id);
-  });
-  $('profileEditPersonBtn').addEventListener('click', () => {
-    closeModal('profileModal');
-    openPersonModal(c.id);
-  });
+  $('profileAddEqBtn').addEventListener('click', () => { closeModal('profileModal'); openEQModal({ preselectContactId: c.id }); });
+  $('profileLogFavorBtn').addEventListener('click', () => { closeModal('profileModal'); openFavorModal(c.id); });
+  $('profileEditPersonBtn').addEventListener('click', () => { closeModal('profileModal'); openPersonModal(c.id); });
 
   openModal('profileModal');
 }
@@ -1185,10 +1231,7 @@ async function handleSaveFavor(e) {
   e.preventDefault();
   const contactId = $('favorContactId').value;
   const summary = $('favorSummary').value.trim();
-  if (!summary) {
-    showToast('Please describe the help received');
-    return;
-  }
+  if (!summary) { showToast('Describe the help received'); return; }
   state.favorsTaken.unshift({
     id: uid('fv'),
     contactId,
@@ -1203,111 +1246,89 @@ async function handleSaveFavor(e) {
   showToast('Reciprocity entry saved');
 }
 
-/* ==================== EXPORT / BACKUP / SETTINGS / PIN ==================== */
+/* ==================== EXPORT / BACKUP (NATIVE ANDROID + WEB) ==================== */
 
-function downloadBlob(blob, filename) {
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function saveExportFile(bytesOrString, filename, mimeType) {
+  const bytes = typeof bytesOrString === 'string' ? new TextEncoder().encode(bytesOrString) : bytesOrString;
+  if (isNativeAndroid() && typeof window.RailEQNative.saveBase64File === 'function') {
+    window.RailEQNative.saveBase64File(filename, mimeType, bytesToBase64(bytes));
+    return;
+  }
+  const blob = new Blob([bytes], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   document.body.appendChild(a);
   a.click();
-  setTimeout(() => {
-    URL.revokeObjectURL(url);
-    a.remove();
-  }, 500);
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 500);
 }
 
 async function exportXlsx() {
   const bytes = buildEQWorkbookBytes(state);
-  const blob = new Blob([bytes], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-  });
-  downloadBlob(blob, `RailEQ_Ledger_${todayIso()}.xlsx`);
+  saveExportFile(bytes, `RailEQ_Ledger_${todayIso()}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   state.settings.lastBackupAt = new Date().toISOString();
   await persist();
   renderBanners();
-  showToast('Excel workbook (.xlsx) downloaded');
+  showToast('Excel workbook (.xlsx) saved');
 }
 
 function exportCsv() {
   const contactMap = new Map(state.contacts.map((c) => [c.id, c]));
   const rows = [
-    ['Logged Date', 'Obliged Person', 'Designation', 'Org', 'City', 'PNR', 'Train No', 'Journey Date', 'Class', 'Pax', 'Route', 'Passenger', 'Channel', 'Helped By', 'Status', 'Notes'],
+    ['Logged Date', 'Obliged Person', 'Designation', 'Org', 'City', 'PNR', 'Train No', 'Journey Date', 'Class', 'Pax', 'Route', 'Passenger', 'Channel', 'Helped By', 'Status', 'Live Status', 'Notes'],
     ...state.eqs.map((e) => {
       const c = contactMap.get(e.contactId);
       return [
-        (e.createdAt || '').slice(0, 10),
-        c?.name || e.contactNameSnapshot || '',
-        c?.designation || '',
-        c?.org || '',
-        c?.city || '',
-        e.pnr || '',
-        e.trainNo || '',
-        e.journeyDate || '',
-        e.travelClass || '',
-        e.paxCount || 1,
-        e.route || '',
-        e.passengerName || '',
-        e.channel || '',
-        e.helpedBy || '',
-        e.status || '',
-        e.notes || ''
+        (e.createdAt || '').slice(0, 10), c?.name || e.contactNameSnapshot || '', c?.designation || '', c?.org || '', c?.city || '',
+        e.pnr || '', e.trainNo || '', e.journeyDate || '', e.travelClass || '', e.paxCount || 1, e.route || '',
+        e.passengerName || '', e.channel || '', e.helpedBy || '', e.status || '', e.liveStatus || '', e.notes || ''
       ];
     })
   ];
-  const csv = buildCsvString(rows);
-  downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `RailEQ_Ledger_${todayIso()}.csv`);
+  saveExportFile(buildCsvString(rows), `RailEQ_Ledger_${todayIso()}.csv`, 'text/csv;charset=utf-8');
   showToast('CSV exported');
 }
 
 async function exportJsonBackup() {
   state.settings.lastBackupAt = new Date().toISOString();
   await persist();
-  const payload = JSON.stringify(state, null, 2);
-  downloadBlob(new Blob([payload], { type: 'application/json' }), `RailEQ_Backup_${todayIso()}.json`);
+  saveExportFile(JSON.stringify(state, null, 2), `RailEQ_Backup_${todayIso()}.json`, 'application/json');
   renderBanners();
   refreshSettingsUI();
-  showToast('Full JSON backup downloaded');
+  showToast('JSON backup saved');
 }
 
 async function handleImportJson(file) {
   if (!file) return;
   try {
-    const text = await file.text();
-    const parsed = JSON.parse(text);
-    if (!Array.isArray(parsed.contacts) || !Array.isArray(parsed.eqs)) {
-      showToast('Invalid RailEQ backup file');
-      return;
-    }
-    const replace = confirm(
-      `Backup contains ${parsed.eqs.length} EQs and ${parsed.contacts.length} people.\n\nPress OK to REPLACE current data, or Cancel to MERGE with current data.`
-    );
+    const parsed = JSON.parse(await file.text());
+    if (!Array.isArray(parsed.contacts) || !Array.isArray(parsed.eqs)) { showToast('Invalid backup file'); return; }
+    const replace = confirm(`Backup has ${parsed.eqs.length} EQs and ${parsed.contacts.length} people.\n\nOK = Replace current data\nCancel = Merge with current data`);
     if (replace) {
-      state = {
-        ...createEmptyState(),
-        ...parsed,
-        settings: { ...state.settings, ...(parsed.settings || {}) }
-      };
+      state = { ...createEmptyState(), ...parsed, settings: { ...state.settings, ...(parsed.settings || {}) } };
     } else {
-      const existingContactIds = new Set(state.contacts.map((c) => c.id));
-      const existingEqIds = new Set(state.eqs.map((e) => e.id));
-      const existingFavorIds = new Set(state.favorsTaken.map((f) => f.id));
-      parsed.contacts.forEach((c) => {
-        if (!existingContactIds.has(c.id)) state.contacts.push(c);
-      });
-      parsed.eqs.forEach((e) => {
-        if (!existingEqIds.has(e.id)) state.eqs.push(e);
-      });
-      (parsed.favorsTaken || []).forEach((f) => {
-        if (!existingFavorIds.has(f.id)) state.favorsTaken.push(f);
-      });
+      const cIds = new Set(state.contacts.map((c) => c.id));
+      const eIds = new Set(state.eqs.map((e) => e.id));
+      const fIds = new Set(state.favorsTaken.map((f) => f.id));
+      parsed.contacts.forEach((c) => { if (!cIds.has(c.id)) state.contacts.push(c); });
+      parsed.eqs.forEach((e) => { if (!eIds.has(e.id)) state.eqs.push(e); });
+      (parsed.favorsTaken || []).forEach((f) => { if (!fIds.has(f.id)) state.favorsTaken.push(f); });
     }
     await persist();
     applyTheme();
     renderAll();
     closeModal('settingsModal');
-    showToast('Backup restored successfully');
+    showToast('Backup restored');
   } catch {
     showToast('Could not read backup file');
   }
@@ -1321,7 +1342,7 @@ function refreshSettingsUI() {
     : 'No backup created yet. Download a JSON or Excel copy regularly.';
   const hasPin = Boolean(state.settings.pinHash);
   $('pinStatusLabel').textContent = hasPin
-    ? 'PIN Lock is ACTIVE. App locks when reopened or via the lock icon.'
+    ? 'PIN Lock is ACTIVE.'
     : 'No PIN set. Add a 4-digit PIN to keep your EQ & contact list private.';
   $('removePinBtn').classList.toggle('hidden', !hasPin);
   $('newPinInput').value = '';
@@ -1335,22 +1356,19 @@ async function handleLoadSampleData() {
   await persist();
   closeModal('settingsModal');
   renderAll();
-  showToast('Demo data loaded — explore freely!');
+  showToast('Demo data loaded');
 }
 
 async function handleClearSampleData() {
   state.eqs = state.eqs.filter((e) => !e.isSample);
   state.favorsTaken = state.favorsTaken.filter((f) => !f.isSample);
-  const referencedIds = new Set([
-    ...state.eqs.map((e) => e.contactId),
-    ...state.favorsTaken.map((f) => f.contactId)
-  ]);
+  const referencedIds = new Set([...state.eqs.map((e) => e.contactId), ...state.favorsTaken.map((f) => f.contactId)]);
   state.contacts = state.contacts
     .filter((c) => !c.isSample || referencedIds.has(c.id))
     .map((c) => (c.isSample && referencedIds.has(c.id) ? { ...c, isSample: false } : c));
   await persist();
   renderAll();
-  showToast('Sample data cleared');
+  showToast('Demo data cleared');
 }
 
 /* ==================== PIN LOCK ==================== */
@@ -1364,8 +1382,7 @@ function showPinLock() {
 }
 
 function updatePinDots() {
-  const dots = $('pinDots').querySelectorAll('.pin-dot');
-  dots.forEach((d, idx) => d.classList.toggle('filled', idx < currentPinBuffer.length));
+  $('pinDots').querySelectorAll('.pin-dot').forEach((d, idx) => d.classList.toggle('filled', idx < currentPinBuffer.length));
 }
 
 async function handlePinDigit(digit) {
@@ -1379,7 +1396,7 @@ async function handlePinDigit(digit) {
       currentPinBuffer = '';
       updatePinDots();
     } else {
-      $('pinError').textContent = 'Incorrect PIN. Try again.';
+      $('pinError').textContent = 'Incorrect PIN';
       currentPinBuffer = '';
       setTimeout(updatePinDots, 200);
     }
@@ -1389,19 +1406,42 @@ async function handlePinDigit(digit) {
 /* ==================== EVENT WIRING ==================== */
 
 function bindEvents() {
-  // Bottom nav
-  document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-  });
+  document.querySelectorAll('.nav-item').forEach((btn) => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
   $('fabAddEQ').addEventListener('click', () => openEQModal());
-  $('viewAllPendingBtn').addEventListener('click', () => {
-    ledgerFilterStatus = 'recommended';
-    document.querySelectorAll('#ledgerStatusChips .chip').forEach((c) => {
-      c.classList.toggle('active', c.dataset.status === 'recommended');
-    });
-    switchTab('ledger');
+  $('quickFindPeopleBtn').addEventListener('click', () => {
+    switchTab('people');
+    setTimeout(() => $('peopleSearch').focus(), 80);
   });
-  $('viewAllPeopleBtn').addEventListener('click', () => switchTab('people'));
+
+  // Home view toggle & Check All
+  $('homeViewToggle').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    homeMode = btn.dataset.homeMode;
+    renderHome();
+  });
+  $('checkAllPendingBtn').addEventListener('click', checkAllPendingStatuses);
+  $('stopBatchBtn').addEventListener('click', () => {
+    batchAbort = true;
+    if (isNativeAndroid() && typeof window.RailEQNative.cancelPnrCheck === 'function') {
+      window.RailEQNative.cancelPnrCheck();
+    }
+    showToast('Stopping status check…');
+  });
+
+  // Stat strip shortcuts
+  $('statStrip').addEventListener('click', (e) => {
+    const cell = e.target.closest('[data-jump]');
+    if (!cell) return;
+    const j = cell.dataset.jump;
+    if (j === 'pending') { homeMode = 'pending'; renderHome(); }
+    else if (j === 'people') { switchTab('people'); }
+    else {
+      ledgerFilterStatus = j === 'done' ? 'done' : 'all';
+      document.querySelectorAll('#ledgerStatusChips .chip').forEach((c) => c.classList.toggle('active', c.dataset.status === ledgerFilterStatus));
+      switchTab('ledger');
+    }
+  });
 
   // Header actions
   $('themeToggleBtn').addEventListener('click', async () => {
@@ -1410,18 +1450,8 @@ function bindEvents() {
     await persist();
   });
   $('lockNowBtn').addEventListener('click', showPinLock);
-  $('openSettingsBtn').addEventListener('click', () => {
-    refreshSettingsUI();
-    openModal('settingsModal');
-  });
+  $('openSettingsBtn').addEventListener('click', () => { refreshSettingsUI(); openModal('settingsModal'); });
   $('clearSampleBannerBtn').addEventListener('click', handleClearSampleData);
-
-  // Home quick search
-  $('homeQuickSearch').addEventListener('input', renderHomeQuickSearch);
-  $('homeSearchClear').addEventListener('click', () => {
-    $('homeQuickSearch').value = '';
-    renderHomeQuickSearch();
-  });
 
   // Ledger filters
   $('ledgerSearch').addEventListener('input', (e) => {
@@ -1443,14 +1473,9 @@ function bindEvents() {
     chip.classList.add('active');
     renderLedger();
   });
-  $('ledgerPeriodFilter').addEventListener('change', (e) => {
-    ledgerFilterPeriod = e.target.value;
-    renderLedger();
-  });
-  $('ledgerChannelFilter').addEventListener('change', (e) => {
-    ledgerFilterChannel = e.target.value;
-    renderLedger();
-  });
+  $('ledgerPeriodFilter').addEventListener('change', (e) => { ledgerFilterPeriod = e.target.value; renderLedger(); });
+  $('ledgerDateJump').addEventListener('change', (e) => { ledgerExactDate = e.target.value; renderLedger(); });
+  $('ledgerDateClear').addEventListener('click', () => { ledgerExactDate = ''; $('ledgerDateJump').value = ''; renderLedger(); });
 
   // People filters
   $('peopleSearch').addEventListener('input', (e) => {
@@ -1470,56 +1495,45 @@ function bindEvents() {
     peopleDomainFilter = chip.dataset.domain;
     renderPeople();
   });
-  $('peopleSort').addEventListener('change', (e) => {
-    peopleSort = e.target.value;
-    renderPeople();
-  });
+  $('peopleSort').addEventListener('change', (e) => { peopleSort = e.target.value; renderPeople(); });
   $('addPersonBtn').addEventListener('click', () => openPersonModal());
 
   // Stats quick export
   $('quickExportXlsxBtn').addEventListener('click', exportXlsx);
   $('quickBackupJsonBtn').addEventListener('click', exportJsonBackup);
 
-  // Delegated card actions across app + profile modal
+  // Delegated clicks
   document.addEventListener('click', async (e) => {
-    // Modal close buttons & backdrop click
     const closeBtn = e.target.closest('[data-close]');
-    if (closeBtn) {
-      closeModal(closeBtn.dataset.close);
-      return;
-    }
-    if (e.target.classList.contains('modal-backdrop')) {
-      closeModal(e.target.id);
-      return;
-    }
+    if (closeBtn) { closeModal(closeBtn.dataset.close); return; }
+    if (e.target.classList.contains('modal-backdrop')) { closeModal(e.target.id); return; }
 
-    // Quick resolve EQ
+    const extBtn = e.target.closest('[data-ext-url]');
+    if (extBtn) { e.stopPropagation(); openExternal(extBtn.dataset.extUrl); return; }
+
+    const checkBtn = e.target.closest('[data-check-pnr]');
+    if (checkBtn) { e.stopPropagation(); await checkSingleEQStatus(checkBtn.dataset.checkPnr); return; }
+
     const resolveBtn = e.target.closest('[data-resolve-eq]');
-    if (resolveBtn) {
-      e.stopPropagation();
-      await handleQuickResolveEQ(resolveBtn.dataset.resolveEq, resolveBtn.dataset.newStatus);
-      return;
-    }
+    if (resolveBtn) { e.stopPropagation(); await handleQuickResolveEQ(resolveBtn.dataset.resolveEq, resolveBtn.dataset.newStatus); return; }
 
-    // WhatsApp update for EQ
     const waBtn = e.target.closest('[data-wa-eq]');
-    if (waBtn) {
-      e.stopPropagation();
-      const eq = state.eqs.find((x) => x.id === waBtn.dataset.waEq);
-      if (eq) openWhatsAppStatus(eq);
-      return;
-    }
+    if (waBtn) { e.stopPropagation(); const eq = state.eqs.find((x) => x.id === waBtn.dataset.waEq); if (eq) openWhatsAppStatus(eq); return; }
 
-    // Edit EQ
     const editEqBtn = e.target.closest('[data-edit-eq]');
-    if (editEqBtn) {
+    if (editEqBtn) { e.stopPropagation(); closeModal('profileModal'); openEQModal({ eqId: editEqBtn.dataset.editEq }); return; }
+
+    const expandBtn = e.target.closest('[data-toggle-expand]');
+    if (expandBtn) {
       e.stopPropagation();
-      closeModal('profileModal');
-      openEQModal({ eqId: editEqBtn.dataset.editEq });
+      const id = expandBtn.dataset.toggleExpand;
+      if (expandedEqIds.has(id)) expandedEqIds.delete(id);
+      else expandedEqIds.add(id);
+      const card = document.querySelector(`[data-eq-card="${CSS.escape(id)}"]`);
+      if (card) card.classList.toggle('expanded', expandedEqIds.has(id));
       return;
     }
 
-    // Delete favor entry
     const delFavBtn = e.target.closest('[data-delete-favor]');
     if (delFavBtn) {
       e.stopPropagation();
@@ -1531,32 +1545,16 @@ function bindEvents() {
       return;
     }
 
-    // Quick + EQ for person
     const quickEqBtn = e.target.closest('[data-quick-eq-for]');
-    if (quickEqBtn) {
-      e.stopPropagation();
-      openEQModal({ preselectContactId: quickEqBtn.dataset.quickEqFor });
-      return;
-    }
+    if (quickEqBtn) { e.stopPropagation(); openEQModal({ preselectContactId: quickEqBtn.dataset.quickEqFor }); return; }
 
-    // Log help taken
     const favorBtn = e.target.closest('[data-log-favor]');
-    if (favorBtn) {
-      e.stopPropagation();
-      openFavorModal(favorBtn.dataset.logFavor);
-      return;
-    }
+    if (favorBtn) { e.stopPropagation(); openFavorModal(favorBtn.dataset.logFavor); return; }
 
-    // Stop propagation on tel/wa links inside person cards
-    if (e.target.closest('[data-stop-prop]')) {
-      return;
-    }
+    if (e.target.closest('[data-stop-prop]')) return;
 
-    // Open person profile
     const personCard = e.target.closest('[data-open-profile]');
-    if (personCard) {
-      openProfileModal(personCard.dataset.openProfile);
-    }
+    if (personCard) openProfileModal(personCard.dataset.openProfile);
   });
 
   // WhatsApp Smart Paste
@@ -1564,33 +1562,23 @@ function bindEvents() {
   $('clipboardPasteBtn').addEventListener('click', async () => {
     try {
       const text = await navigator.clipboard.readText();
-      if (!text) {
-        showToast('Clipboard is empty');
-        return;
-      }
+      if (!text) { showToast('Clipboard is empty'); return; }
       $('waRawInput').value = text;
       runSmartParse(text);
     } catch {
-      showToast('Tap inside the box and paste directly');
+      showToast('Tap inside the box and paste');
       $('waRawInput').focus();
     }
   });
 
-  // Contact autocomplete in EQ modal
+  // Autocomplete
   $('eqContactSearch').addEventListener('focus', renderContactAutocomplete);
-  $('eqContactSearch').addEventListener('input', () => {
-    $('eqContactId').value = '';
-    renderContactAutocomplete();
-  });
+  $('eqContactSearch').addEventListener('input', () => { $('eqContactId').value = ''; renderContactAutocomplete(); });
   $('contactAutocomplete').addEventListener('click', (e) => {
     const pick = e.target.closest('[data-pick-contact]');
     if (pick) {
       const c = getContactById(pick.dataset.pickContact);
-      if (c) {
-        $('eqContactId').value = c.id;
-        $('eqContactSearch').value = c.name;
-        $('inlineNewContactBox').classList.add('hidden');
-      }
+      if (c) { $('eqContactId').value = c.id; $('eqContactSearch').value = c.name; $('inlineNewContactBox').classList.add('hidden'); }
       $('contactAutocomplete').classList.remove('open');
       return;
     }
@@ -1603,25 +1591,21 @@ function bindEvents() {
       $('inlineDesignation').focus();
     }
   });
-  $('cancelInlineContact').addEventListener('click', () => {
-    $('inlineNewContactBox').classList.add('hidden');
-  });
+  $('cancelInlineContact').addEventListener('click', () => $('inlineNewContactBox').classList.add('hidden'));
 
   // Domain pickers
   $('inlineDomainPicker').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-pick-domain]');
     if (!btn) return;
     const d = btn.dataset.pickDomain;
-    if (inlineSelectedDomains.has(d)) inlineSelectedDomains.delete(d);
-    else inlineSelectedDomains.add(d);
+    if (inlineSelectedDomains.has(d)) inlineSelectedDomains.delete(d); else inlineSelectedDomains.add(d);
     btn.classList.toggle('selected');
   });
   $('personDomainPicker').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-pick-domain]');
     if (!btn) return;
     const d = btn.dataset.pickDomain;
-    if (personSelectedDomains.has(d)) personSelectedDomains.delete(d);
-    else personSelectedDomains.add(d);
+    if (personSelectedDomains.has(d)) personSelectedDomains.delete(d); else personSelectedDomains.add(d);
     btn.classList.toggle('selected');
   });
   $('addCustomDomainBtn').addEventListener('click', async () => {
@@ -1636,11 +1620,8 @@ function bindEvents() {
     renderDomainPicker('personDomainPicker', personSelectedDomains);
   });
 
-  // EQ Form status pills & channel
-  $('eqStatusPills').addEventListener('click', (e) => {
-    const btn = e.target.closest('.status-opt');
-    if (btn) setEqStatusPill(btn.dataset.val);
-  });
+  // Forms
+  $('eqStatusPills').addEventListener('click', (e) => { const btn = e.target.closest('.status-opt'); if (btn) setEqStatusPill(btn.dataset.val); });
   $('eqChannel').addEventListener('change', toggleHelpedByField);
   $('eqForm').addEventListener('submit', handleSaveEQ);
   $('deleteEqBtn').addEventListener('click', async () => {
@@ -1653,16 +1634,11 @@ function bindEvents() {
     showToast('EQ deleted');
   });
 
-  // Person Form
   $('personForm').addEventListener('submit', handleSavePerson);
   $('deletePersonBtn').addEventListener('click', async () => {
     const id = $('personId').value;
     if (!id) return;
-    const linked = state.eqs.filter((e) => e.contactId === id).length;
-    const msg = linked
-      ? `Delete this person? Their ${linked} EQ record(s) will remain in the Ledger with their name saved.`
-      : 'Delete this person from your directory?';
-    if (!confirm(msg)) return;
+    if (!confirm('Delete this person from your directory? Their past EQ records remain in the Ledger.')) return;
     state.contacts = state.contacts.filter((c) => c.id !== id);
     state.favorsTaken = state.favorsTaken.filter((f) => f.contactId !== id);
     await persist();
@@ -1671,10 +1647,9 @@ function bindEvents() {
     showToast('Person deleted');
   });
 
-  // Favor Form
   $('favorForm').addEventListener('submit', handleSaveFavor);
 
-  // Settings Actions
+  // Settings
   $('saveProfileSettingsBtn').addEventListener('click', async () => {
     state.settings.officerName = $('setOfficerName').value.trim();
     state.settings.division = $('setDivision').value.trim();
@@ -1686,18 +1661,11 @@ function bindEvents() {
   $('exportCsvBtn').addEventListener('click', exportCsv);
   $('exportJsonBtn').addEventListener('click', exportJsonBackup);
   $('importJsonTriggerBtn').addEventListener('click', () => $('importJsonInput').click());
-  $('importJsonInput').addEventListener('change', (e) => {
-    handleImportJson(e.target.files?.[0]);
-    e.target.value = '';
-  });
+  $('importJsonInput').addEventListener('change', (e) => { handleImportJson(e.target.files?.[0]); e.target.value = ''; });
 
-  // PIN Settings
   $('setPinBtn').addEventListener('click', async () => {
     const pin = $('newPinInput').value.replace(/\D/g, '');
-    if (pin.length !== 4) {
-      showToast('Enter exactly 4 digits');
-      return;
-    }
+    if (pin.length !== 4) { showToast('Enter exactly 4 digits'); return; }
     const salt = uid('salt');
     state.settings.pinSalt = salt;
     state.settings.pinHash = await hashPin(pin, salt);
@@ -1716,25 +1684,17 @@ function bindEvents() {
     showToast('PIN lock disabled');
   });
 
-  // PIN keypad
   $('pinPad').addEventListener('click', (e) => {
     const key = e.target.closest('.pin-key');
     if (!key) return;
-    if (key.dataset.digit !== undefined) {
-      handlePinDigit(key.dataset.digit);
-    } else if (key.dataset.action === 'clear') {
-      currentPinBuffer = '';
-      updatePinDots();
-    } else if (key.dataset.action === 'back') {
-      currentPinBuffer = currentPinBuffer.slice(0, -1);
-      updatePinDots();
-    }
+    if (key.dataset.digit !== undefined) handlePinDigit(key.dataset.digit);
+    else if (key.dataset.action === 'clear') { currentPinBuffer = ''; updatePinDots(); }
+    else if (key.dataset.action === 'back') { currentPinBuffer = currentPinBuffer.slice(0, -1); updatePinDots(); }
   });
 
-  // Sample & Wipe
   $('loadSampleBtn').addEventListener('click', handleLoadSampleData);
   $('wipeAllBtn').addEventListener('click', async () => {
-    if (!confirm('Wipe ALL EQ records and contacts from this device? Make sure you downloaded a backup first.')) return;
+    if (!confirm('Wipe ALL EQ records and contacts from this device?')) return;
     const theme = state.settings.theme;
     state = createEmptyState();
     state.settings.theme = theme;
@@ -1744,19 +1704,14 @@ function bindEvents() {
     showToast('All data cleared');
   });
 
-  // Close autocomplete on outside click
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('.autocomplete-wrap')) {
-      $('contactAutocomplete').classList.remove('open');
-    }
+    if (!e.target.closest('.autocomplete-wrap')) $('contactAutocomplete').classList.remove('open');
   });
 }
 
 function registerServiceWorker() {
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {
-      // Non-fatal in dev
-    });
+  if (!isNativeAndroid() && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 }
 
@@ -1766,9 +1721,7 @@ async function init() {
   applyHeader();
   bindEvents();
   renderAll();
-  if (state.settings.pinHash) {
-    showPinLock();
-  }
+  if (state.settings.pinHash) showPinLock();
   registerServiceWorker();
 }
 

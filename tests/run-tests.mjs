@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { parseWhatsAppEQ } from '../js/parser.js';
+import { parsePnrPageText } from '../js/pnr-parser.js';
 import { buildCsvString, buildEQWorkbookBytes } from '../js/xlsx-export.js';
 import { buildSampleData, hashPin } from '../js/storage.js';
 
@@ -111,4 +112,74 @@ console.log('Running RailEQ automated tests...\n');
   console.log('✓ Test 7 passed: Salted PIN hashing');
 }
 
-console.log('\nAll 7 automated tests passed!');
+// Test 8: ConfirmTkt PNR parser - All confirmed with berths
+{
+  const pageText = `
+    PNR 8241928374
+    12951 Mumbai Rajdhani
+    Chart Prepared
+    Passenger 1
+    Booking Status: RLWL 4
+    Current Status: CNF B2 34 LB
+    Passenger 2
+    Booking Status: RLWL 5
+    Current Status: CNF B2 35 MB
+  `;
+  const res = parsePnrPageText(pageText, '8241928374');
+  assert.equal(res.recognized, true);
+  assert.equal(res.chartPrepared, true);
+  assert.equal(res.suggestedStatus, 'done');
+  assert.deepEqual(res.berths, ['B2/34/LB', 'B2/35/MB']);
+  console.log('✓ Test 8 passed: ConfirmTkt PNR confirmed + berth extraction');
+}
+
+// Test 9: ConfirmTkt PNR parser - Partial confirmation after chart prepared
+{
+  const pageText = `
+    PNR 2748192034
+    Chart Prepared
+    Passenger 1 | GNWL 12 | CNF/A1/18
+    Passenger 2 | GNWL 13 | WL 2
+  `;
+  const res = parsePnrPageText(pageText, '2748192034');
+  assert.equal(res.recognized, true);
+  assert.equal(res.suggestedStatus, 'partial');
+  assert.equal(res.counts.cnf, 1);
+  assert.equal(res.counts.wl, 1);
+  console.log('✓ Test 9 passed: ConfirmTkt partial confirmation after charting');
+}
+
+// Test 10: ConfirmTkt PNR parser - Still WL before charting (keep pending)
+{
+  const pageText = `
+    PNR 4512398765
+    Chart Not Prepared
+    Passenger 1
+    Booking Status: GNWL 18
+    Current Status: GNWL 6
+  `;
+  const res = parsePnrPageText(pageText, '4512398765');
+  assert.equal(res.recognized, true);
+  assert.equal(res.chartPrepared, false);
+  assert.equal(res.suggestedStatus, 'recommended');
+  assert.ok(res.summary.includes('Chart Not Prepared'));
+  console.log('✓ Test 10 passed: ConfirmTkt WL before charting keeps pending');
+}
+
+// Test 11: ConfirmTkt PNR parser - WL after chart prepared -> Not Done
+{
+  const pageText = `
+    PNR 6491827364
+    Chart Prepared
+    Passenger 1
+    Booking Status: RLWL 9
+    Current Status: RLWL 3
+  `;
+  const res = parsePnrPageText(pageText, '6491827364');
+  assert.equal(res.recognized, true);
+  assert.equal(res.chartPrepared, true);
+  assert.equal(res.suggestedStatus, 'not_done');
+  console.log('✓ Test 11 passed: ConfirmTkt WL after charting -> Not Done');
+}
+
+console.log('\nAll 11 automated tests passed!');

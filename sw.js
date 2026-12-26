@@ -1,4 +1,4 @@
-const CACHE_NAME = 'raileq-cache-v1';
+const CACHE_NAME = 'raileq-cache-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const ASSETS = [
   './css/styles.css',
   './js/app.js',
   './js/parser.js',
+  './js/pnr-parser.js',
   './js/storage.js',
   './js/xlsx-export.js',
   './assets/icon.svg',

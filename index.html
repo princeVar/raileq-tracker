@@ -44,16 +44,22 @@
   </div>
 
   <div class="app-shell">
-    <!-- Top Header -->
+    <!-- Compact Top Header -->
     <header class="app-header">
       <div class="brand">
         <div class="brand-emblem">EQ</div>
         <div class="brand-text">
-          <h1 class="brand-title" id="headerTitle">RailEQ Ledger</h1>
-          <p class="brand-subtitle" id="headerSubtitle">Private Offline EQ &amp; Goodwill Bank</p>
+          <h1 class="brand-title" id="headerTitle">RailEQ</h1>
+          <p class="brand-subtitle" id="headerSubtitle">Daily EQ Register</p>
         </div>
       </div>
       <div class="header-actions">
+        <button class="icon-btn" id="quickFindPeopleBtn" title="Find Who Can Help" aria-label="Search People">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+        </button>
         <button class="icon-btn" id="themeToggleBtn" title="Toggle Dark Mode" aria-label="Toggle Dark Mode">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
@@ -75,60 +81,50 @@
     </header>
 
     <main class="app-main">
-      <!-- TAB 1: HOME / DASHBOARD -->
+      <!-- TAB 1: PENDING / DAILY DATEWISE AGENDA (Uncluttered Opening Screen) -->
       <section id="tab-home" class="tab-panel active">
         <div id="backupBanner" class="banner hidden"></div>
         <div id="sampleBanner" class="banner hidden">
-          <span>Viewing <strong>Sample Data</strong> for preview.</span>
-          <button class="banner-btn" id="clearSampleBannerBtn">Clear Sample</button>
+          <span>Viewing <strong>Demo Data</strong>.</span>
+          <button class="banner-btn" id="clearSampleBannerBtn">Clear Demo</button>
         </div>
 
-        <!-- Instant "Who can help me?" finder -->
-        <div class="search-box">
-          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-            <circle cx="11" cy="11" r="8"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-          </svg>
-          <input type="search" id="homeQuickSearch" placeholder="Need help? Search 'Medical', 'Police', 'Delhi'..." autocomplete="off" />
-          <button class="clear-btn" id="homeSearchClear" aria-label="Clear">×</button>
-        </div>
-        <div id="homeQuickResults" class="card-list hidden" style="margin-bottom:14px;"></div>
+        <!-- Slim Single-Row Summary Strip -->
+        <div class="stat-strip" id="statStrip"></div>
 
-        <!-- KPIs -->
-        <div class="kpi-grid" id="kpiGrid"></div>
-
-        <!-- Pending Charting Queue -->
-        <div class="section-head">
-          <h2 class="section-title">
-            Needs Update (Pending)
-            <span class="count-pill urgent" id="pendingCountPill">0</span>
-          </h2>
-          <button class="link-btn" id="viewAllPendingBtn">See Ledger →</button>
+        <!-- Pending Action Header with Check All Status -->
+        <div class="agenda-toolbar" id="agendaToolbar">
+          <div class="segmented" id="homeViewToggle">
+            <button class="seg-btn active" data-home-mode="pending">Pending</button>
+            <button class="seg-btn" data-home-mode="all_dates">All Dates</button>
+          </div>
+          <button class="check-all-btn" id="checkAllPendingBtn">
+            <span>🔄 Check All Status</span>
+          </button>
         </div>
-        <div id="pendingQueue" class="card-list"></div>
 
-        <!-- Top Obliged Contacts -->
-        <div class="section-head">
-          <h2 class="section-title">Top Goodwill Contacts</h2>
-          <button class="link-btn" id="viewAllPeopleBtn">Directory →</button>
+        <!-- Live Batch PNR Check Progress Bar -->
+        <div id="batchCheckBar" class="batch-bar hidden">
+          <div class="batch-bar-top">
+            <strong id="batchProgressText">Checking PNRs…</strong>
+            <button type="button" id="stopBatchBtn" class="batch-stop-btn">Stop</button>
+          </div>
+          <div class="batch-track"><div id="batchProgressFill" class="batch-fill"></div></div>
+          <div id="batchSubText" class="batch-sub"></div>
         </div>
-        <div id="topContactsList" class="card-list"></div>
 
-        <!-- Channel & Monthly Breakdown -->
-        <div class="section-head">
-          <h2 class="section-title">EQs by Channel</h2>
-        </div>
-        <div id="channelBreakdown" class="panel-card"></div>
+        <!-- Datewise Grouped Agenda -->
+        <div id="datewiseAgenda" class="datewise-list"></div>
       </section>
 
-      <!-- TAB 2: EQ LEDGER -->
+      <!-- TAB 2: DATEWISE LEDGER (Search + Full History) -->
       <section id="tab-ledger" class="tab-panel">
         <div class="search-box">
           <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
-          <input type="search" id="ledgerSearch" placeholder="Search PNR, train, person, passenger, route..." autocomplete="off" />
+          <input type="search" id="ledgerSearch" placeholder="Search PNR, train, person, passenger..." autocomplete="off" />
           <button class="clear-btn" id="ledgerSearchClear" aria-label="Clear">×</button>
         </div>
 
@@ -148,13 +144,12 @@
             <option value="90d">Last 90 Days</option>
             <option value="year">This Year</option>
           </select>
-          <select id="ledgerChannelFilter" class="select-pill" aria-label="EQ Channel">
-            <option value="all">All Channels</option>
-          </select>
+          <input type="date" id="ledgerDateJump" class="select-pill" aria-label="Filter by exact journey date" title="Jump to specific journey date" />
+          <button type="button" id="ledgerDateClear" class="secondary-btn hidden" style="padding:8px 10px;font-size:12px;">All Dates</button>
         </div>
 
         <div id="ledgerSummaryLine" class="muted" style="margin:0 2px 10px;"></div>
-        <div id="ledgerList" class="card-list"></div>
+        <div id="ledgerList" class="datewise-list"></div>
       </section>
 
       <!-- TAB 3: PEOPLE GOODWILL BANK -->
@@ -164,7 +159,7 @@
             <circle cx="11" cy="11" r="8"></circle>
             <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
           </svg>
-          <input type="search" id="peopleSearch" placeholder="Search name, dept, city, hospital, cadre..." autocomplete="off" />
+          <input type="search" id="peopleSearch" placeholder="Who can help? Search 'Medical', 'Police', 'Delhi'..." autocomplete="off" />
           <button class="clear-btn" id="peopleSearchClear" aria-label="Clear">×</button>
         </div>
 
@@ -175,10 +170,10 @@
             <option value="done_desc">Sort: Most EQs Done</option>
             <option value="rec_desc">Sort: Most Recommended</option>
             <option value="recent">Sort: Recently Obliged</option>
-            <option value="net_goodwill">Sort: Highest Goodwill Balance</option>
+            <option value="net_goodwill">Sort: Goodwill Balance</option>
             <option value="name_asc">Sort: Name (A–Z)</option>
           </select>
-          <button class="secondary-btn" id="addPersonBtn" style="padding:9px 13px;font-size:13px;white-space:nowrap;">+ Person</button>
+          <button class="secondary-btn" id="addPersonBtn" style="padding:9px 13px;font-size:13px;">+ Person</button>
         </div>
 
         <div id="peopleSummaryLine" class="muted" style="margin:0 2px 10px;"></div>
@@ -190,9 +185,14 @@
         <div class="kpi-grid" id="statsKpiGrid"></div>
 
         <div class="section-head">
-          <h2 class="section-title">Monthly EQs (Recommended vs Done)</h2>
+          <h2 class="section-title">Monthly EQs (Done / Rec.)</h2>
         </div>
         <div id="monthlyChart" class="panel-card"></div>
+
+        <div class="section-head">
+          <h2 class="section-title">EQs by Channel</h2>
+        </div>
+        <div id="channelBreakdown" class="panel-card"></div>
 
         <div class="section-head">
           <h2 class="section-title">Goodwill by Help Domain</h2>
@@ -205,11 +205,11 @@
         <div id="colleaguesList" class="panel-card"></div>
 
         <div class="section-head">
-          <h2 class="section-title">Quick Export</h2>
+          <h2 class="section-title">Export &amp; Backup</h2>
         </div>
         <div class="panel-card btn-row">
-          <button class="primary-btn" id="quickExportXlsxBtn">Download Excel (.xlsx)</button>
-          <button class="secondary-btn" id="quickBackupJsonBtn">Backup (.json)</button>
+          <button class="primary-btn" id="quickExportXlsxBtn">📊 Excel (.xlsx)</button>
+          <button class="secondary-btn" id="quickBackupJsonBtn">💾 Backup (.json)</button>
         </div>
       </section>
     </main>
@@ -219,10 +219,12 @@
       <div class="bottom-nav-inner">
         <button class="nav-item active" data-tab="home">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
-            <polyline points="9 22 9 12 15 12 15 22"></polyline>
+            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+            <line x1="16" y1="2" x2="16" y2="6"></line>
+            <line x1="8" y1="2" x2="8" y2="6"></line>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
           </svg>
-          <span>Home</span>
+          <span>Pending</span>
           <span class="nav-badge" id="navPendingBadge"></span>
         </button>
 
@@ -276,9 +278,9 @@
         <div class="paste-box" id="whatsappPasteSection">
           <div class="paste-head">
             <span class="paste-label">⚡ WhatsApp Smart Paste</span>
-            <button type="button" class="paste-btn" id="clipboardPasteBtn">Paste from Clipboard</button>
+            <button type="button" class="paste-btn" id="clipboardPasteBtn">Paste</button>
           </div>
-          <textarea id="waRawInput" aria-label="Paste WhatsApp EQ message" placeholder="Paste WhatsApp EQ message here (e.g., PNR 8241928374 12951 28 Dec 2A 2pax NDLS to MMCT for Dr Sharma)..."></textarea>
+          <textarea id="waRawInput" aria-label="Paste WhatsApp EQ message" placeholder="Paste WhatsApp EQ message (e.g., PNR 8241928374 12951 28 Dec 2A 2pax NDLS to MMCT)..."></textarea>
           <div id="parseStatus" class="parse-status"></div>
         </div>
 
@@ -514,7 +516,7 @@
   <div id="settingsModal" class="modal-backdrop" role="dialog" aria-modal="true">
     <div class="sheet">
       <div class="sheet-header">
-        <h3 class="sheet-title">Privacy, Backup &amp; Export</h3>
+        <h3 class="sheet-title">Privacy, Backup &amp; Settings</h3>
         <button class="sheet-close" data-close="settingsModal" aria-label="Close">×</button>
       </div>
       <div class="sheet-body">
