@@ -109,12 +109,12 @@ function extractTrainNo(text, pnr, phone) {
   if (pnr) cleaned = cleaned.replace(new RegExp(pnr.split('').join('[\\s-]?'), 'g'), ' ');
   if (phone) cleaned = cleaned.replace(new RegExp(phone.split('').join('[\\s-]?'), 'g'), ' ');
 
-  // 1. Explicit train label
-  const explicit = cleaned.match(/(?:train(?:\s*no\.?)?|tr\.?\s*no\.?|t\.?\s*no\.?)\s*[:#\-]?\s*([012]\d{4})\b/i);
+  // 1. Explicit train label (allows any 5-digit Indian Railways train number)
+  const explicit = cleaned.match(/(?:train(?:\s*no\.?)?|tr\.?\s*no\.?|t\.?\s*no\.?)\s*[:#\-]?\s*(\d{5})\b/i);
   if (explicit) return explicit[1];
 
-  // 2. Standalone 5-digit Indian Railways train number (starts with 0, 1, or 2)
-  const standalone = cleaned.match(/(?<!\d)([012]\d{4})(?!\d)/);
+  // 2. Standalone 5-digit Indian Railways train number (0/1/2 Express/Special, 5/6/7 Passenger/MEMU/DEMU)
+  const standalone = cleaned.match(/(?<!\d)([012567]\d{4})(?!\d)/);
   if (standalone) return standalone[1];
 
   return '';
@@ -131,6 +131,18 @@ function extractDate(text, refDate = new Date()) {
     let y = parseInt(numeric[3], 10);
     if (y < 100) y += 2000;
     if (d >= 1 && d <= 31 && m >= 1 && m <= 12) {
+      const iso = toIsoDate(y, m - 1, d);
+      if (iso) return iso;
+    }
+  }
+
+  // 1b. Short DD/MM or DD-MM without year (e.g., 28/12 or 02-01)
+  const shortNumeric = text.match(/(?<!\d)(\d{1,2})[\/\-](\d{1,2})(?![\/\-\d])/);
+  if (shortNumeric) {
+    const d = parseInt(shortNumeric[1], 10);
+    const m = parseInt(shortNumeric[2], 10);
+    if (d >= 1 && d <= 31 && m >= 1 && m <= 12) {
+      const y = resolveYearForMonthDay(m - 1, d, today);
       const iso = toIsoDate(y, m - 1, d);
       if (iso) return iso;
     }
@@ -184,7 +196,7 @@ function extractClass(text) {
 }
 
 function extractPax(text) {
-  const m1 = text.match(/\b(\d{1,2})\s*(?:pax|passengers?|berths?|seats?|tickets?|persons?|berth|seat|ticket|person|p)\b/i);
+  const m1 = text.match(/\b(\d{1,2})\s*(?:pax|passengers?|berths?|seats?|tickets?|persons?|adults?|members?|people|berth|seat|ticket|person|p)\b/i);
   if (m1) {
     const n = parseInt(m1[1], 10);
     if (n >= 1 && n <= 12) return n;
@@ -198,11 +210,18 @@ function extractPax(text) {
 }
 
 function extractRoute(text) {
-  // Station codes like NDLS to MMCT, BCT-NDLS, HWH -> NDLS
-  const codePair = text.match(/\b([A-Z]{2,5})\s*(?:to|->|→|-)\s*([A-Z]{2,5})\b/);
-  const STOP_WORDS = new Set(['PNR', 'DOJ', 'EQ', 'HQ', 'AC', 'SL', 'WL', 'RAC', 'CNF', 'SIR', 'PLS', 'FOR', 'THE', 'AND', 'VIA', 'MOB', 'PAX', 'REQ', 'BY', 'OF', 'IN', 'ON', 'AT', 'TO', 'FROM']);
-  if (codePair && !STOP_WORDS.has(codePair[1]) && !STOP_WORDS.has(codePair[2])) {
-    return `${codePair[1]} → ${codePair[2]}`;
+  const STOP_WORDS = new Set(['PNR', 'DOJ', 'EQ', 'HQ', 'AC', 'SL', 'WL', 'RAC', 'CNF', 'SIR', 'PLS', 'FOR', 'THE', 'AND', 'VIA', 'MOB', 'PAX', 'REQ', 'BY', 'OF', 'IN', 'ON', 'AT', 'TO', 'FROM', 'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']);
+  // Station codes like NDLS to MMCT, BCT-NDLS, HWH -> NDLS, or lowercase ndls to mmct
+  const codePair = text.match(/\b([A-Za-z]{2,5})\s*(?:to|->|→|-)\s*([A-Za-z]{2,5})\b/);
+  if (codePair) {
+    const a = codePair[1];
+    const b = codePair[2];
+    const aUp = a.toUpperCase();
+    const bUp = b.toUpperCase();
+    const looksLikeCode = (s) => s === s.toUpperCase() || (s === s.toLowerCase() && s.length <= 4 && !/^(help|book|with|from|that|this|have|will|need|seat|time|date|name)$/.test(s));
+    if (looksLikeCode(a) && looksLikeCode(b) && !STOP_WORDS.has(aUp) && !STOP_WORDS.has(bUp)) {
+      return `${aUp} → ${bUp}`;
+    }
   }
   // City names like "Delhi to Mumbai"
   const cityPair = text.match(/\b(?:from\s+)?([A-Z][a-z]{2,15}(?:\s+[A-Z][a-z]{2,12})?)\s+to\s+([A-Z][a-z]{2,15}(?:\s+[A-Z][a-z]{2,12})?)\b/);

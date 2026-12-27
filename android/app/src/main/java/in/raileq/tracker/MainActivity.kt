@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.JavascriptInterface
@@ -32,6 +33,8 @@ class MainActivity : AppCompatActivity() {
     private var pageReady = false
     private var activePnrDialog: PnrCheckerDialog? = null
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private var backgroundedAtMs: Long = 0L
+    private var suppressNextRelock = false
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -73,6 +76,7 @@ class MainActivity : AppCompatActivity() {
                 fileUploadCallback?.onReceiveValue(null)
                 fileUploadCallback = filePathCallback
                 return try {
+                    suppressNextRelock = true
                     val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
@@ -80,6 +84,7 @@ class MainActivity : AppCompatActivity() {
                     filePickerLauncher.launch(intent)
                     true
                 } catch (_: Exception) {
+                    suppressNextRelock = false
                     fileUploadCallback = null
                     false
                 }
@@ -126,6 +131,38 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    override fun onStop() {
+        super.onStop()
+        backgroundedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (pageReady && backgroundedAtMs > 0L) {
+            val awayMs = SystemClock.elapsedRealtime() - backgroundedAtMs
+            backgroundedAtMs = 0L
+            if (suppressNextRelock) {
+                suppressNextRelock = false
+            } else if (awayMs >= 10_000L) {
+                // Re-lock PIN after switching away to another app for >= 10 seconds
+                webView.post {
+                    webView.evaluateJavascript("window.onNativeAppResumed && window.onNativeAppResumed();", null)
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        activePnrDialog?.dismissQuietly()
+        activePnrDialog = null
+        try {
+            webView.stopLoading()
+            webView.destroy()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingShareIntent(intent)
@@ -162,25 +199,33 @@ class MainActivity : AppCompatActivity() {
     private fun saveAndShareFile(filename: String, mimeType: String, base64Data: String) {
         try {
             val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+            var savedToDownloads = false
 
-            // 1. Save to Downloads folder
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, filename)
-                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            // 1. Best-effort save to public Downloads folder (Android 10+ MediaStore needs no permission;
+            //    Android 7-9 wrapped safely so missing legacy storage permission never blocks Share Sheet)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, filename)
+                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        savedToDownloads = true
+                    }
+                } else {
+                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    dir.mkdirs()
+                    File(dir, filename).writeBytes(bytes)
+                    savedToDownloads = true
                 }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                }
-            } else {
-                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                dir.mkdirs()
-                File(dir, filename).writeBytes(bytes)
+            } catch (_: Exception) {
+                savedToDownloads = false
             }
 
-            // 2. Also open native Android Share sheet for 1-tap Drive / WhatsApp backup
+            // 2. Always open native Android Share sheet via FileProvider (works on all Android versions)
             val exportDir = File(cacheDir, "exports").apply { mkdirs() }
             val tempFile = File(exportDir, filename)
             tempFile.writeBytes(bytes)
@@ -191,9 +236,12 @@ class MainActivity : AppCompatActivity() {
                 putExtra(Intent.EXTRA_STREAM, contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            Toast.makeText(this, "Saved to Downloads/$filename", Toast.LENGTH_LONG).show()
+            val msg = if (savedToDownloads) "Saved to Downloads/$filename" else "Ready to save or share $filename"
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            suppressNextRelock = true
             startActivity(Intent.createChooser(shareIntent, "Share or Save $filename"))
         } catch (e: Exception) {
+            suppressNextRelock = false
             Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
@@ -205,7 +253,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun checkPnr(pnr: String, eqId: String, mode: String) {
             runOnUiThread {
-                activePnrDialog?.cancel()
+                activePnrDialog?.dismissQuietly()
                 val dlg = PnrCheckerDialog(
                     context = this@MainActivity,
                     pnr = pnr,
@@ -237,6 +285,13 @@ class MainActivity : AppCompatActivity() {
         fun updatePnrDialogStatus(summaryText: String) {
             runOnUiThread {
                 activePnrDialog?.updateCapturedBanner(summaryText)
+            }
+        }
+
+        @JavascriptInterface
+        fun resumePnrPolling() {
+            runOnUiThread {
+                activePnrDialog?.resumePolling()
             }
         }
 

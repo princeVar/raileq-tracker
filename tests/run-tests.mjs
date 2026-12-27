@@ -260,4 +260,97 @@ console.log('Running RailEQ automated tests...\n');
   console.log('✓ Test 15 passed: Passenger block with Current before Booking reads Current only');
 }
 
-console.log('\nAll 15 automated tests passed!');
+// Test 16 (Regression): Berth-only Current Status cell ("B2, 34, LB") without CNF word
+{
+  const pageText = `
+    PNR 8241928374
+    Chart Prepared
+    Current Status
+    B2, 34, LB
+    Booking Status
+    RLWL 4
+  `;
+  const res = parsePnrPageText(pageText, '8241928374', ['B2, 34, LB']);
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.cnf, 1);
+  assert.equal(res.counts.wl, 0);
+  assert.equal(res.suggestedStatus, 'done');
+  assert.deepEqual(res.berths, ['B2/34/LB']);
+  console.log('✓ Test 16 passed: Berth-only Current Status ("B2, 34, LB") recognized as Done + berth');
+}
+
+// Test 17 (Regression): "Confirmed B2 34 LB" and "Confirm B2 34" extract berths cleanly
+{
+  const r1 = parsePnrPageText('PNR 8241928374\nChart Prepared', '8241928374', ['Confirmed B2 34 LB']);
+  assert.equal(r1.suggestedStatus, 'done');
+  assert.deepEqual(r1.berths, ['B2/34/LB']);
+  const r2 = parsePnrPageText('PNR 8241928374\nChart Prepared', '8241928374', ['Confirm A1 12']);
+  assert.equal(r2.suggestedStatus, 'done');
+  assert.deepEqual(r2.berths, ['A1/12']);
+  console.log('✓ Test 17 passed: Confirmed / Confirm with coach & berth extracted cleanly');
+}
+
+// Test 18 (Regression): Stray promo line below stacked table never causes odd-count double counting
+{
+  const pageText = `
+    PNR 8241928374
+    Chart Prepared
+    Current Status
+    Booking Status
+    CNF B2 34
+    RLWL 4
+    Confirmed ticket
+  `;
+  const res = parsePnrPageText(pageText, '8241928374');
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.cnf, 1);
+  assert.equal(res.counts.wl, 0);
+  assert.equal(res.suggestedStatus, 'done');
+  console.log('✓ Test 18 passed: Stray promo line ignored; stacked pairing stays accurate');
+}
+
+// Test 19 (Regression): RAC after Chart Prepared -> Partial (boarding guaranteed), not Not Done
+{
+  const res = parsePnrPageText('PNR 8241928374\nChart Prepared', '8241928374', ['RAC 4']);
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.rac, 1);
+  assert.equal(res.suggestedStatus, 'partial');
+  console.log('✓ Test 19 passed: RAC after Chart Prepared maps to Partial (not rejected Not Done)');
+}
+
+// Test 20 (Regression): Premature skeleton page with 0 passenger statuses returns recognized=false
+{
+  const res = parsePnrPageText('PNR 8241928374\nChart Not Prepared\nLoading passenger details...', '8241928374', []);
+  assert.equal(res.recognized, false);
+  console.log('✓ Test 20 passed: Skeleton page with 0 passengers rejected so polling continues');
+}
+
+// Test 21 (Regression): WhatsApp parser handles DD/MM, 5xxxx trains, lowercase codes, and "adults"
+{
+  const res = parseWhatsAppEQ('PNR 8241928374 Train 51234 28/12 SL 2 adults ndls to mmct', [], refDate);
+  assert.equal(res.trainNo, '51234');
+  assert.equal(res.journeyDate, '2026-12-28');
+  assert.equal(res.paxCount, 2);
+  assert.equal(res.route, 'NDLS → MMCT');
+  console.log('✓ Test 21 passed: Short DD/MM date, 5xxxx train, lowercase route, and adults pax');
+}
+
+// Test 22 (Regression): XLSX strips illegal XML control characters & includes Live PNR Status
+{
+  const bytes = buildEQWorkbookBytes({
+    contacts: [{ id: '1', name: 'Test\x00\x0bUser' }],
+    eqs: [{ id: 'e1', contactId: '1', pnr: '8241928374', status: 'done', liveStatus: '1 CNF (B2/34)', notes: 'Hi\x1fThere' }],
+    favorsTaken: []
+  });
+  const text = new TextDecoder().decode(bytes);
+  assert.ok(text.includes('TestUser'));
+  assert.ok(text.includes('HiThere'));
+  assert.equal(text.includes('Test\x00'), false);
+  assert.equal(text.includes('Test\x0b'), false);
+  assert.equal(text.includes('Hi\x1f'), false);
+  assert.ok(text.includes('Live PNR Status'));
+  assert.ok(text.includes('1 CNF (B2/34)'));
+  console.log('✓ Test 22 passed: XLSX strips illegal XML control chars & exports Live PNR Status');
+}
+
+console.log('\nAll 22 automated tests passed!');

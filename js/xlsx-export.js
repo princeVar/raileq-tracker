@@ -34,11 +34,22 @@ function encodeUTF8(str) {
 function xmlEscape(val) {
   if (val === null || val === undefined) return '';
   return String(val)
+    // Strip XML 1.0 illegal control characters (e.g. \x00, \x0B, \x1F copied from WhatsApp)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+function toLocalDateStr(isoOrDate) {
+  if (!isoOrDate) return '';
+  const s = String(isoOrDate);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s.slice(0, 10);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function colLetter(index) {
@@ -282,12 +293,13 @@ export function buildEQWorkbookBytes(data) {
       'Channel',
       'Helped By (Colleague)',
       'Status',
+      'Live PNR Status',
       'Notes'
     ],
     ...eqs.map((e) => {
       const c = contactMap.get(e.contactId);
       return [
-        (e.createdAt || '').slice(0, 10),
+        toLocalDateStr(e.createdAt),
         c ? c.name : (e.contactNameSnapshot || 'Unknown'),
         c ? [c.designation, c.org].filter(Boolean).join(', ') : '',
         c ? (c.domains || []).join(', ') : '',
@@ -301,6 +313,7 @@ export function buildEQWorkbookBytes(data) {
         e.channel || 'Own Division',
         e.helpedBy || '',
         e.status || 'recommended',
+        e.liveStatus || '',
         e.notes || ''
       ];
     })
@@ -368,7 +381,7 @@ export function buildEQWorkbookBytes(data) {
     {
       name: 'EQ Ledger',
       rows: ledgerRows,
-      widths: [13, 22, 24, 22, 14, 10, 13, 8, 6, 16, 20, 16, 18, 13, 30]
+      widths: [13, 22, 24, 22, 14, 10, 13, 8, 6, 16, 20, 16, 18, 13, 26, 30]
     },
     {
       name: 'People Goodwill Bank',

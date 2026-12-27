@@ -1,4 +1,4 @@
-const CACHE_NAME = 'raileq-cache-v3';
+const CACHE_NAME = 'raileq-cache-v4';
 const ASSETS = [
   './',
   './index.html',

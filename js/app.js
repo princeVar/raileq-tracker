@@ -42,6 +42,7 @@ let activePnrLastResult = null;
 let activeCheckingEqId = null;
 let batchRunning = false;
 let batchAbort = false;
+let contactAutoMatchedFromPaste = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -66,6 +67,15 @@ function todayIso() {
 function offsetIso(days) {
   const d = new Date();
   d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function toLocalIsoDate(isoOrDate) {
+  if (!isoOrDate) return '';
+  const s = String(isoOrDate);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s.slice(0, 10);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
@@ -285,6 +295,11 @@ window.onNativePnrResult = async (payloadJson) => {
       showToast(`PNR ${payload.pnr}: ${parsed.summary}`, 3200);
       return;
     }
+    // Premature skeleton page with 0 passenger statuses -> tell Kotlin dialog to keep polling
+    if (isNativeAndroid() && typeof window.RailEQNative.resumePnrPolling === 'function') {
+      window.RailEQNative.resumePnrPolling();
+    }
+    return;
   }
 
   if (phase === 'closed') {
@@ -330,7 +345,18 @@ window.onNativeBackPressed = () => {
   return false;
 };
 
+// Re-lock PIN when returning to RailEQ after switching away to another app
+window.onNativeAppResumed = () => {
+  if (state.settings.pinHash && !$('pinOverlay').classList.contains('open')) {
+    showPinLock();
+  }
+};
+
 async function checkSingleEQStatus(eqId) {
+  if (batchRunning) {
+    showToast('Check All is already running');
+    return;
+  }
   const eq = state.eqs.find((e) => e.id === eqId);
   if (!eq) return;
   const pnr = (eq.pnr || '').replace(/\D/g, '');
@@ -483,7 +509,7 @@ function renderCompactEQCard(eq) {
         <div class="eq-row-bar">
           ${
             hasValidPnr
-              ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}">${isChecking ? '⏳ Checking…' : '🔍 Check Status'}</button>`
+              ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}" ${batchRunning ? 'disabled' : ''}>${isChecking ? '⏳ Checking…' : '🔍 Check Status'}</button>`
               : ''
           }
           <button class="act-btn done" data-resolve-eq="${esc(eq.id)}" data-new-status="done">✓ Done</button>
@@ -666,16 +692,15 @@ function renderHome() {
 
 function renderLedger() {
   const q = ledgerQuery.trim().toLowerCase();
-  const now = new Date();
   const monthPrefix = todayIso().slice(0, 7);
   const yearPrefix = todayIso().slice(0, 4);
-  const ninetyDaysAgo = new Date(now.getTime() - 90 * 86400000).toISOString().slice(0, 10);
+  const ninetyDaysAgo = offsetIso(-90);
 
   $('ledgerDateClear').classList.toggle('hidden', !ledgerExactDate);
 
   const filtered = state.eqs.filter((e) => {
     if (ledgerFilterStatus !== 'all' && e.status !== ledgerFilterStatus) return false;
-    const refDate = (e.journeyDate || e.createdAt || '').slice(0, 10);
+    const refDate = e.journeyDate ? e.journeyDate.slice(0, 10) : toLocalIsoDate(e.createdAt);
     if (ledgerExactDate && refDate !== ledgerExactDate) return false;
     if (!ledgerExactDate) {
       if (ledgerFilterPeriod === 'month' && !refDate.startsWith(monthPrefix)) return false;
@@ -948,6 +973,7 @@ function openEQModal({ eqId = '', preselectContactId = '' } = {}) {
   $('deleteEqBtn').classList.toggle('hidden', !isEdit);
   $('waRawInput').value = '';
   $('parseStatus').textContent = '';
+  contactAutoMatchedFromPaste = false;
   $('inlineNewContactBox').classList.add('hidden');
   inlineSelectedDomains = new Set();
   renderDomainPicker('inlineDomainPicker', inlineSelectedDomains);
@@ -1010,9 +1036,10 @@ function runSmartParse(rawText) {
     if (DEFAULT_CHANNELS.includes(mapped)) { $('eqChannel').value = mapped; toggleHelpedByField(); }
   }
   if (parsed.phone && !$('inlinePhone').value) $('inlinePhone').value = parsed.phone;
-  if (parsed.matchedContact && !$('eqContactId').value) {
+  if (parsed.matchedContact && (!$('eqContactId').value || contactAutoMatchedFromPaste)) {
     $('eqContactId').value = parsed.matchedContact.id;
     $('eqContactSearch').value = parsed.matchedContact.name;
+    contactAutoMatchedFromPaste = true;
     foundLabels.push(`Matched: ${parsed.matchedContact.name}`);
   }
 
@@ -1092,7 +1119,17 @@ async function handleSaveEQ(e) {
 
   if (eqId) {
     const idx = state.eqs.findIndex((x) => x.id === eqId);
-    if (idx !== -1) state.eqs[idx] = { ...state.eqs[idx], ...payload, updatedAt: new Date().toISOString() };
+    if (idx !== -1) {
+      const prev = state.eqs[idx];
+      const clearLive = prev.pnr !== payload.pnr || prev.status !== payload.status;
+      state.eqs[idx] = {
+        ...prev,
+        ...payload,
+        liveStatus: clearLive ? '' : (prev.liveStatus || ''),
+        lastCheckedAt: clearLive ? '' : (prev.lastCheckedAt || ''),
+        updatedAt: new Date().toISOString()
+      };
+    }
     showToast('EQ updated');
   } else {
     state.eqs.unshift({ id: uid('eq'), ...payload, createdAt: new Date().toISOString() });
@@ -1108,6 +1145,10 @@ async function handleQuickResolveEQ(eqId, newStatus) {
   const eq = state.eqs.find((e) => e.id === eqId);
   if (!eq) return;
   eq.status = newStatus;
+  // Clear stale pre-resolution PNR chip when manually resolved
+  if (newStatus !== 'recommended') {
+    eq.liveStatus = '';
+  }
   eq.updatedAt = new Date().toISOString();
   await persist();
   renderAll();
@@ -1313,7 +1354,7 @@ function exportCsv() {
     ...state.eqs.map((e) => {
       const c = contactMap.get(e.contactId);
       return [
-        (e.createdAt || '').slice(0, 10), c?.name || e.contactNameSnapshot || '', c?.designation || '', c?.org || '', c?.city || '',
+        toLocalIsoDate(e.createdAt), c?.name || e.contactNameSnapshot || '', c?.designation || '', c?.org || '', c?.city || '',
         e.pnr || '', e.trainNo || '', e.journeyDate || '', e.travelClass || '', e.paxCount || 1, e.route || '',
         e.passengerName || '', e.channel || '', e.helpedBy || '', e.status || '', e.liveStatus || '', e.notes || ''
       ];
@@ -1339,7 +1380,19 @@ async function handleImportJson(file) {
     if (!Array.isArray(parsed.contacts) || !Array.isArray(parsed.eqs)) { showToast('Invalid backup file'); return; }
     const replace = confirm(`Backup has ${parsed.eqs.length} EQs and ${parsed.contacts.length} people.\n\nOK = Replace current data\nCancel = Merge with current data`);
     if (replace) {
-      state = { ...createEmptyState(), ...parsed, settings: { ...state.settings, ...(parsed.settings || {}) } };
+      // Preserve current device's PIN lock so restoring an older backup never locks the officer out
+      const currentPinHash = state.settings.pinHash || '';
+      const currentPinSalt = state.settings.pinSalt || '';
+      state = {
+        ...createEmptyState(),
+        ...parsed,
+        settings: {
+          ...state.settings,
+          ...(parsed.settings || {}),
+          pinHash: currentPinHash,
+          pinSalt: currentPinSalt
+        }
+      };
     } else {
       const cIds = new Set(state.contacts.map((c) => c.id));
       const eIds = new Set(state.eqs.map((e) => e.id));
@@ -1553,8 +1606,11 @@ function bindEvents() {
       const id = expandBtn.dataset.toggleExpand;
       if (expandedEqIds.has(id)) expandedEqIds.delete(id);
       else expandedEqIds.add(id);
-      const card = document.querySelector(`[data-eq-card="${CSS.escape(id)}"]`);
-      if (card) card.classList.toggle('expanded', expandedEqIds.has(id));
+      const isNowExpanded = expandedEqIds.has(id);
+      // Toggle ALL copies of this card (both background list and open Goodwill Profile modal)
+      document.querySelectorAll(`[data-eq-card="${CSS.escape(id)}"]`).forEach((card) => {
+        card.classList.toggle('expanded', isNowExpanded);
+      });
       return;
     }
 
@@ -1597,12 +1653,21 @@ function bindEvents() {
 
   // Autocomplete
   $('eqContactSearch').addEventListener('focus', renderContactAutocomplete);
-  $('eqContactSearch').addEventListener('input', () => { $('eqContactId').value = ''; renderContactAutocomplete(); });
+  $('eqContactSearch').addEventListener('input', () => {
+    $('eqContactId').value = '';
+    contactAutoMatchedFromPaste = false;
+    renderContactAutocomplete();
+  });
   $('contactAutocomplete').addEventListener('click', (e) => {
     const pick = e.target.closest('[data-pick-contact]');
     if (pick) {
       const c = getContactById(pick.dataset.pickContact);
-      if (c) { $('eqContactId').value = c.id; $('eqContactSearch').value = c.name; $('inlineNewContactBox').classList.add('hidden'); }
+      if (c) {
+        $('eqContactId').value = c.id;
+        $('eqContactSearch').value = c.name;
+        contactAutoMatchedFromPaste = false;
+        $('inlineNewContactBox').classList.add('hidden');
+      }
       $('contactAutocomplete').classList.remove('open');
       return;
     }

@@ -5,10 +5,13 @@
  */
 
 const STATUS_TOKEN_REGEX =
-  /\b(CNF(?:[\s\/,-]+[A-Z]{1,2}\d{1,2}[\s\/,-]+\d{1,3}(?:[\s\/,-]+(?:LB|MB|UB|SL|SU|WS|NC|SM))?)?|Confirmed|RAC[\s\/-]*\d*|GNWL[\s\/-]*\d+|RLWL[\s\/-]*\d+|PQWL[\s\/-]*\d+|TQWL[\s\/-]*\d+|WL[\s\/-]*\d+|CAN(?:\/MOD)?|Cancelled)\b/gi;
+  /\b((?:CNF|Confirmed|Confirm)(?:[\s\/,-]+[A-Z]{1,2}\d{1,2}[\s\/,-]+\d{1,3}(?:[\s\/,-]+(?:LB|MB|UB|SL|SU|WS|NC|SM))?)?|RAC[\s\/-]*\d*|GNWL[\s\/-]*\d+|RLWL[\s\/-]*\d+|PQWL[\s\/-]*\d+|TQWL[\s\/-]*\d+|WL[\s\/-]*\d+|CAN(?:\/MOD)?|Cancelled)\b/gi;
+
+const BERTH_ONLY_REGEX =
+  /\b([A-Z]{1,2}\d{1,2})[\s,\/-]+(\d{1,3})(?:[\s,\/-]+(LB|MB|UB|SL|SU|WS|NC|SM))?\b/i;
 
 const MARKETING_LINE_REGEX =
-  /\b(?:chances|probability|prediction|guarantee|refund|free cancellation|alternates|train ticket|book now|confirmtkt|download app|trip guarantee|travel guarantee|faq|what is|how to)\b/i;
+  /\b(?:chances|probability|prediction|guarantee|refund|free cancellation|alternates|train ticket|book now|confirmtkt|download app|trip guarantee|travel guarantee|faq|what is|how to|confirmed ticket)\b/i;
 
 export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses = []) {
   const text = String(rawText || '').replace(/\r/g, '\n');
@@ -52,7 +55,14 @@ export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses =
       if (!cleaned) continue;
       const match = cleaned.match(STATUS_TOKEN_REGEX);
       if (match && match.length > 0) {
-        passengers.push(classifyStatusToken(match[0]));
+        passengers.push(classifyStatusToken(match[0], cleaned));
+      } else {
+        // ConfirmTkt sometimes renders confirmed cells purely as coach/berth ("B2, 34, LB")
+        const berthOnly = cleaned.match(BERTH_ONLY_REGEX);
+        if (berthOnly) {
+          const berth = formatBerth(berthOnly[1], berthOnly[2], berthOnly[3]);
+          passengers.push({ kind: 'cnf', raw: `CNF ${berth}`, berth });
+        }
       }
     }
   }
@@ -69,21 +79,17 @@ export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses =
   if (berths.length === 0 && passengers.some((p) => p.kind === 'cnf')) {
     const berthMatches = [
       ...compact.matchAll(
-        /\bCNF[\s\/,-]+([A-Z]{1,2}\d{1,2})[\s\/,-]+(\d{1,3})(?:[\s\/,-]+(LB|MB|UB|SL|SU|WS))?\b/gi
+        /\b(?:CNF|Confirmed|Confirm)[\s\/,-]+([A-Z]{1,2}\d{1,2})[\s\/,-]+(\d{1,3})(?:[\s\/,-]+(LB|MB|UB|SL|SU|WS|NC|SM))?\b/gi
       )
     ];
     for (const bm of berthMatches) {
-      berths.push(`${bm[1].toUpperCase()}/${bm[2]}${bm[3] ? '/' + bm[3].toUpperCase() : ''}`);
+      berths.push(formatBerth(bm[1], bm[2], bm[3]));
     }
   }
 
-  const hasPnrContext =
-    !expectedPnr || compact.replace(/\D/g, '').includes(expectedPnr.replace(/\D/g, ''));
-  if (passengers.length === 0 && chartPrepared === null) {
-    return { recognized: false, reason: 'loading' };
-  }
-  if (passengers.length === 0 && !hasPnrContext) {
-    return { recognized: false, reason: 'no_pnr_match' };
+  // Require at least 1 passenger status so premature skeleton pages never false-trigger
+  if (passengers.length === 0) {
+    return { recognized: false, reason: 'no_passengers_yet' };
   }
 
   const counts = { cnf: 0, rac: 0, wl: 0, can: 0 };
@@ -98,9 +104,10 @@ export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses =
     suggestedStatus = 'cancelled';
   } else if (activeTotal > 0 && counts.cnf === activeTotal) {
     suggestedStatus = 'done';
-  } else if (counts.cnf > 0 && (counts.wl > 0 || counts.rac > 0) && chartPrepared === true) {
+  } else if (chartPrepared === true && (counts.cnf > 0 || counts.rac > 0) && (counts.wl > 0 || counts.rac > 0)) {
+    // Mix of CNF+WL, CNF+RAC, or RAC after charting (RAC guarantees boarding/seat, not rejected WL)
     suggestedStatus = 'partial';
-  } else if (counts.cnf === 0 && activeTotal > 0 && chartPrepared === true) {
+  } else if (counts.cnf === 0 && counts.rac === 0 && counts.wl > 0 && chartPrepared === true) {
     suggestedStatus = 'not_done';
   } else {
     suggestedStatus = 'recommended';
@@ -130,6 +137,10 @@ export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses =
   };
 }
 
+function formatBerth(coach, num, pref) {
+  return `${String(coach).toUpperCase()}/${num}${pref ? '/' + String(pref).toUpperCase() : ''}`;
+}
+
 function detectHeaderOrder(compactText) {
   const lower = compactText.toLowerCase();
   const idxCurrent = lower.indexOf('current status');
@@ -142,7 +153,7 @@ function detectHeaderOrder(compactText) {
   }
   return {
     hasBothHeaders: false,
-    currentFirst: false // IndianRail default: Booking Status then Current Status
+    currentFirst: false
   };
 }
 
@@ -166,12 +177,18 @@ function extractCurrentStatusesFromText(compactText) {
       }
       const windowText = blockLines.join(' | ');
 
-      // Prefer text immediately after explicit "Current Status" label (stopping before "Booking Status")
       const currSectionMatch = windowText.match(/current\s*status\s*[:|-]?\s*([^|]+)/i);
       if (currSectionMatch) {
-        const currTok = currSectionMatch[1].match(STATUS_TOKEN_REGEX);
+        const seg = currSectionMatch[1].trim();
+        const currTok = seg.match(STATUS_TOKEN_REGEX);
         if (currTok && currTok.length) {
-          passengers.push(classifyStatusToken(currTok[0]));
+          passengers.push(classifyStatusToken(currTok[0], seg));
+          continue;
+        }
+        const berthOnly = seg.match(BERTH_ONLY_REGEX);
+        if (berthOnly) {
+          const berth = formatBerth(berthOnly[1], berthOnly[2], berthOnly[3]);
+          passengers.push({ kind: 'cnf', raw: `CNF ${berth}`, berth });
           continue;
         }
       }
@@ -186,17 +203,29 @@ function extractCurrentStatusesFromText(compactText) {
   }
   if (passengers.length > 0) return passengers;
 
-  // Strategy B: Explicit "Current Status: <token>" lines (ignoring "Booking Status" lines completely)
+  // Strategy B: Explicit "Current Status: <token>" lines (ignoring "Booking Status" lines)
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (/^current\s*status\b/i.test(line)) {
-      const inlineTok = line.replace(/^current\s*status\s*[:|-]?/i, '').match(STATUS_TOKEN_REGEX);
+      const rest = line.replace(/^current\s*status\s*[:|-]?/i, '').trim();
+      const inlineTok = rest.match(STATUS_TOKEN_REGEX);
       if (inlineTok && inlineTok.length) {
-        passengers.push(classifyStatusToken(inlineTok[0]));
+        passengers.push(classifyStatusToken(inlineTok[0], rest));
+      } else if (rest && BERTH_ONLY_REGEX.test(rest)) {
+        const bm = rest.match(BERTH_ONLY_REGEX);
+        const berth = formatBerth(bm[1], bm[2], bm[3]);
+        passengers.push({ kind: 'cnf', raw: `CNF ${berth}`, berth });
       } else if (i + 1 < lines.length && !/^booking\s*status\b/i.test(lines[i + 1])) {
-        const nextTok = lines[i + 1].match(STATUS_TOKEN_REGEX);
-        if (nextTok && nextTok.length && !MARKETING_LINE_REGEX.test(lines[i + 1])) {
-          passengers.push(classifyStatusToken(nextTok[0]));
+        const nextLine = lines[i + 1];
+        if (!MARKETING_LINE_REGEX.test(nextLine)) {
+          const nextTok = nextLine.match(STATUS_TOKEN_REGEX);
+          if (nextTok && nextTok.length) {
+            passengers.push(classifyStatusToken(nextTok[0], nextLine));
+          } else if (BERTH_ONLY_REGEX.test(nextLine)) {
+            const bm = nextLine.match(BERTH_ONLY_REGEX);
+            const berth = formatBerth(bm[1], bm[2], bm[3]);
+            passengers.push({ kind: 'cnf', raw: `CNF ${berth}`, berth });
+          }
         }
       }
     }
@@ -204,8 +233,6 @@ function extractCurrentStatusesFromText(compactText) {
   if (passengers.length > 0) return passengers;
 
   // Strategy C: Tabular layout starting after Booking Status / Current Status headers
-  // Handles BOTH single-line rows ("RLWL 4 | CNF B2 34") AND stacked mobile rows where
-  // Booking Status and Current Status appear on consecutive lines!
   let startIdx = 0;
   for (let i = 0; i < lines.length; i++) {
     if (/\b(?:current\s*status|booking\s*status)\b/i.test(lines[i])) {
@@ -218,31 +245,37 @@ function extractCurrentStatusesFromText(compactText) {
     const line = lines[i];
     if (MARKETING_LINE_REGEX.test(line)) continue;
     if (/^booking\s*status\b/i.test(line)) continue;
-    // Stop if we clearly left the passenger status section (FAQ / footer / train schedule)
     if (/^(?:faq|frequently\s+asked|disclaimer|train\s+schedule|about\s+pnr|live\s+train)/i.test(line)) {
       break;
     }
 
     const tokens = [...line.matchAll(STATUS_TOKEN_REGEX)].map((m) => m[1].trim());
     if (tokens.length >= 2) {
-      // Same row has both Booking & Current status -> take ONLY Current Status
       passengers.push(classifyStatusToken(currentFirst ? tokens[0] : tokens[tokens.length - 1]));
     } else if (
       tokens.length === 1 &&
-      /^(?:CNF|Confirmed|RAC|GNWL|RLWL|PQWL|TQWL|WL|CAN|Cancelled)/i.test(line)
+      /^(?:CNF|Confirmed|Confirm|RAC|GNWL|RLWL|PQWL|TQWL|WL|CAN|Cancelled)\b/i.test(line)
     ) {
       standaloneTokens.push(tokens[0]);
+    } else if (
+      hasBothHeaders &&
+      currentFirst &&
+      standaloneTokens.length % 2 === 0 &&
+      /^[A-Z]{1,2}\d{1,2}[\s,\/-]+\d{1,3}(?:[\s,\/-]+(?:LB|MB|UB|SL|SU|WS|NC|SM))?$/i.test(line)
+    ) {
+      // Coach/berth-only Current Status cell on its own line
+      standaloneTokens.push(`CNF ${line}`);
     }
   }
 
   if (passengers.length > 0) return passengers;
 
-  // If both "Booking Status" and "Current Status" headers exist and values appeared on
-  // separate consecutive lines (e.g. ConfirmTkt mobile: line1=CNF, line2=RLWL), pair them
-  // and keep ONLY the Current Status half of each pair!
+  // Pair consecutive [Current, Booking] or [Booking, Current] tokens safely,
+  // dropping any trailing odd stray banner token instead of falling back to un-paired double counting!
   if (standaloneTokens.length > 0) {
-    if (hasBothHeaders && standaloneTokens.length >= 2 && standaloneTokens.length % 2 === 0) {
-      for (let i = 0; i < standaloneTokens.length; i += 2) {
+    if (hasBothHeaders && standaloneTokens.length >= 2) {
+      const pairEnd = standaloneTokens.length - (standaloneTokens.length % 2);
+      for (let i = 0; i < pairEnd; i += 2) {
         const chosen = currentFirst ? standaloneTokens[i] : standaloneTokens[i + 1];
         passengers.push(classifyStatusToken(chosen));
       }
@@ -256,18 +289,15 @@ function extractCurrentStatusesFromText(compactText) {
   return passengers;
 }
 
-function classifyStatusToken(raw) {
+function classifyStatusToken(raw, fullCell = '') {
   const token = String(raw || '').trim();
+  const context = String(fullCell || token).trim();
   if (/^(?:CAN|Cancelled)/i.test(token)) {
     return { kind: 'can', raw: token, berth: '' };
   }
-  if (/^(?:CNF|Confirmed)/i.test(token)) {
-    const bm = token.match(
-      /([A-Z]{1,2}\d{1,2})[\s\/,-]+(\d{1,3})(?:[\s\/,-]+(LB|MB|UB|SL|SU|WS))?/i
-    );
-    const berth = bm
-      ? `${bm[1].toUpperCase()}/${bm[2]}${bm[3] ? '/' + bm[3].toUpperCase() : ''}`
-      : '';
+  if (/^(?:CNF|Confirmed|Confirm)/i.test(token)) {
+    const bm = context.match(BERTH_ONLY_REGEX);
+    const berth = bm ? formatBerth(bm[1], bm[2], bm[3]) : '';
     return { kind: 'cnf', raw: token, berth };
   }
   if (/^RAC/i.test(token)) {
