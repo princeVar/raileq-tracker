@@ -182,4 +182,82 @@ console.log('Running RailEQ automated tests...\n');
   console.log('✓ Test 11 passed: ConfirmTkt WL after charting -> Not Done');
 }
 
-console.log('\nAll 11 automated tests passed!');
+// Test 12 (Regression): ConfirmTkt mobile stacked rows (Current Status first, Booking Status second)
+// Previously double-counted 1 CNF + 1 WL as Partial!
+{
+  const pageText = `
+    PNR 8241928374
+    12951 Mumbai Rajdhani
+    Chart Prepared
+    S.No
+    Current Status
+    Booking Status
+    1
+    CNF B2 34 LB
+    RLWL 4
+  `;
+  const res = parsePnrPageText(pageText, '8241928374');
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.cnf, 1);
+  assert.equal(res.counts.wl, 0);
+  assert.equal(res.suggestedStatus, 'done');
+  assert.deepEqual(res.berths, ['B2/34/LB']);
+  console.log('✓ Test 12 passed: Mobile stacked Current/Booking Status counts ONLY Current Status (Done, not Partial)');
+}
+
+// Test 13 (Regression): ConfirmTkt stacked rows (Booking Status first, Current Status second) for 2 pax
+{
+  const pageText = `
+    PNR 4512398765
+    Chart Prepared
+    Booking Status
+    Current Status
+    1
+    GNWL 8
+    CNF A1 12
+    2
+    GNWL 9
+    CNF A1 14
+  `;
+  const res = parsePnrPageText(pageText, '4512398765');
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.cnf, 2);
+  assert.equal(res.counts.wl, 0);
+  assert.equal(res.suggestedStatus, 'done');
+  console.log('✓ Test 13 passed: Stacked Booking-then-Current 2 pax returns 2 CNF (Done)');
+}
+
+// Test 14 (Regression): DOM Current Status array takes strict priority over Booking Status in raw text
+{
+  const pageText = `
+    PNR 8241928374
+    Chart Prepared
+    Booking Status: RLWL 4
+    Current Status: CNF B2 34 LB
+  `;
+  const res = parsePnrPageText(pageText, '8241928374', ['CNF B2 34 LB']);
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.cnf, 1);
+  assert.equal(res.counts.wl, 0);
+  assert.equal(res.suggestedStatus, 'done');
+  console.log('✓ Test 14 passed: DOM currentStatuses ignores Booking Status completely');
+}
+
+// Test 15 (Regression): Passenger 1 block with Current Status BEFORE Booking Status
+{
+  const pageText = `
+    PNR 8241928374
+    Chart Prepared
+    Passenger 1
+    Current Status: CNF B2 34
+    Booking Status: RLWL 4
+  `;
+  const res = parsePnrPageText(pageText, '8241928374');
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.cnf, 1);
+  assert.equal(res.counts.wl, 0);
+  assert.equal(res.suggestedStatus, 'done');
+  console.log('✓ Test 15 passed: Passenger block with Current before Booking reads Current only');
+}
+
+console.log('\nAll 15 automated tests passed!');

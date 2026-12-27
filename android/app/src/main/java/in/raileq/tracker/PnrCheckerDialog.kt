@@ -4,10 +4,12 @@ import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.webkit.CookieManager
@@ -19,41 +21,57 @@ import android.webkit.WebViewClient
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * In-app Chromium WebView sheet that opens ConfirmTkt PNR status directly,
- * auto-fills PNR if ConfirmTkt lands on the form, reads rendered passenger &
- * charting status cleanly, and returns it to RailEQ.
+ * In-app Chromium WebView sheet for ConfirmTkt PNR status checking.
+ * - Extracts ONLY the "Current Status" column/fields from the DOM (never Booking Status).
+ * - In single-check mode (autoClose = false): updates RailEQ immediately, turns the header
+ *   green with the captured summary, and keeps the ConfirmTkt page open until the user taps Done.
+ * - In Check All mode (autoClose = true): captures status, shows green summary for 1.5s,
+ *   offers a "Pause" button to hold the page open, and advances cleanly on close.
  */
 class PnrCheckerDialog(
     private val context: Context,
     private val pnr: String,
     private val eqId: String,
     private val autoClose: Boolean,
-    private val onResult: (JSONObject) -> Unit
+    private val onEvent: (JSONObject) -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var dialog: Dialog? = null
     private var webView: WebView? = null
+    private var headerLayout: LinearLayout? = null
     private var subtitleView: TextView? = null
+    private var pauseBtn: TextView? = null
+    private var closeBtn: TextView? = null
     private var progressBar: ProgressBar? = null
-    private var finished = false
+
+    private var captured = false
+    private var closed = false
+    private var pausedByUser = false
     private var pollCount = 0
     private var formInjected = false
 
     private val maxPolls = 18 // ~23 seconds
 
+    private val autoAdvanceRunnable = Runnable {
+        if (!closed && !pausedByUser) {
+            emitClosed(ok = true, reason = "auto_advance")
+        }
+    }
+
     private val pollRunnable = object : Runnable {
         override fun run() {
-            if (finished) return
+            if (captured || closed) return
             pollCount++
             inspectPage()
-            if (!finished && pollCount < maxPolls) {
+            if (!captured && !closed && pollCount < maxPolls) {
                 handler.postDelayed(this, 1300L)
-            } else if (!finished) {
-                subtitleView?.text = "Tap Close after viewing status manually"
-                progressBar?.visibility = android.view.View.GONE
+            } else if (!captured && !closed) {
+                subtitleView?.text = "View status below, then tap Close"
+                progressBar?.visibility = View.GONE
             }
         }
     }
@@ -64,7 +82,11 @@ class PnrCheckerDialog(
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dlg.setCancelable(true)
         dlg.setOnCancelListener {
-            finishWithError("closed_by_user")
+            if (captured) {
+                emitClosed(ok = true, reason = "done_by_user")
+            } else {
+                emitClosed(ok = false, reason = "closed_by_user")
+            }
         }
 
         val density = context.resources.displayMetrics.density
@@ -79,13 +101,14 @@ class PnrCheckerDialog(
             setBackgroundColor(Color.WHITE)
         }
 
-        // Top Navy Header Bar
+        // Top Header Bar
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#0F2537"))
-            setPadding(dp(16), dp(12), dp(12), dp(12))
+            setPadding(dp(14), dp(11), dp(11), dp(11))
         }
+        headerLayout = header
 
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -93,38 +116,75 @@ class PnrCheckerDialog(
         }
 
         val titleTv = TextView(context).apply {
-            text = "ConfirmTkt · PNR $pnr"
+            text = "PNR $pnr"
             setTextColor(Color.WHITE)
-            textSize = 15.5f
-            setTypeface(null, android.graphics.Typeface.BOLD)
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
         }
 
         subtitleView = TextView(context).apply {
-            text = "Loading live PNR status…"
+            text = "Loading ConfirmTkt live status…"
             setTextColor(Color.parseColor("#E4BE6A"))
             textSize = 12f
         }
 
         titleCol.addView(titleTv)
         titleCol.addView(subtitleView)
+        header.addView(titleCol)
 
-        val closeBtn = TextView(context).apply {
-            text = "Close ✕"
+        // Optional "Pause" button in Check All mode so officer can hold and view any PNR
+        if (autoClose) {
+            val pBtn = TextView(context).apply {
+                text = "Pause"
+                setTextColor(Color.WHITE)
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(10), dp(7), dp(10), dp(7))
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                lp.marginEnd = dp(6)
+                layoutParams = lp
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#335573"))
+                    cornerRadius = dp(8).toFloat()
+                }
+                setOnClickListener {
+                    if (!pausedByUser) {
+                        pausedByUser = true
+                        handler.removeCallbacks(autoAdvanceRunnable)
+                        text = "Next →"
+                        subtitleView?.text = "Paused — tap Next → when ready"
+                    } else {
+                        emitClosed(ok = true, reason = "next_by_user")
+                    }
+                }
+            }
+            pauseBtn = pBtn
+            header.addView(pBtn)
+        }
+
+        val cBtn = TextView(context).apply {
+            text = if (autoClose) "Stop ✕" else "Close ✕"
             setTextColor(Color.WHITE)
-            textSize = 13f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#254967"))
                 cornerRadius = dp(8).toFloat()
             }
             setOnClickListener {
-                finishWithError("closed_by_user")
+                if (captured && !autoClose) {
+                    emitClosed(ok = true, reason = "done_by_user")
+                } else {
+                    emitClosed(ok = false, reason = "closed_by_user")
+                }
             }
         }
-
-        header.addView(titleCol)
-        header.addView(closeBtn)
+        closeBtn = cBtn
+        header.addView(cBtn)
 
         progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
@@ -139,7 +199,6 @@ class PnrCheckerDialog(
             settings.loadWithOverviewMode = true
             settings.useWideViewPort = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            // Clean mobile Chrome UA (strip '; wv' marker)
             val defaultUa = settings.userAgentString
             settings.userAgentString = defaultUa.replace("; wv", "")
         }
@@ -151,14 +210,13 @@ class PnrCheckerDialog(
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
-                // Stay inside WebView for confirmtkt pages; block app-store deep links
                 return !url.startsWith("http://") && !url.startsWith("https://")
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (!finished) {
-                    subtitleView?.text = "Reading passenger status…"
+                if (!captured && !closed) {
+                    subtitleView?.text = "Reading current status…"
                     handler.removeCallbacks(pollRunnable)
                     handler.postDelayed(pollRunnable, 900L)
                 }
@@ -172,7 +230,7 @@ class PnrCheckerDialog(
         dlg.setContentView(root)
         val screenHeight = context.resources.displayMetrics.heightPixels
         dlg.window?.apply {
-            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, (screenHeight * 0.86).toInt())
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, (screenHeight * 0.88).toInt())
             setGravity(Gravity.BOTTOM)
             setBackgroundDrawableResource(android.R.color.white)
         }
@@ -181,15 +239,25 @@ class PnrCheckerDialog(
         webView = wv
         dlg.show()
 
-        // Direct ConfirmTkt PNR status URL (auto-loads without CAPTCHA)
         wv.loadUrl("https://www.confirmtkt.com/pnr-status/$pnr")
+    }
+
+    fun updateCapturedBanner(summaryText: String) {
+        handler.post {
+            if (closed) return@post
+            headerLayout?.setBackgroundColor(Color.parseColor("#166534"))
+            subtitleView?.setTextColor(Color.parseColor("#DCFCE7"))
+            subtitleView?.text = summaryText
+            if (!autoClose) {
+                closeBtn?.text = "Done ✓"
+            }
+        }
     }
 
     private fun inspectPage() {
         val wv = webView ?: return
         val safePnr = pnr.replace("'", "")
 
-        // Step 1: If ConfirmTkt redirected to the blank form, fill the PNR box and submit once
         if (!formInjected) {
             val fillScript = """
                 (function() {
@@ -216,41 +284,118 @@ class PnrCheckerDialog(
             }
         }
 
-        // Step 2: Read rendered body text and check if passenger/chart status is present
+        // DOM-aware extractor: reads ONLY the "Current Status" column/fields and ignores "Booking Status"
         val readScript = """
             (function() {
+              var currentStatuses = [];
+              var statusRe = /\b(CNF|Confirmed|RAC|GNWL|RLWL|PQWL|TQWL|WL|CAN|Cancelled)\b/i;
+
+              // Method 1: HTML <table> with a "Current Status" column header
+              var tables = Array.from(document.querySelectorAll('table'));
+              for (var t = 0; t < tables.length; t++) {
+                var rows = Array.from(tables[t].querySelectorAll('tr'));
+                var currCol = -1;
+                var coachCol = -1;
+                var headerRowIdx = -1;
+                for (var r = 0; r < Math.min(rows.length, 3); r++) {
+                  var cells = Array.from(rows[r].querySelectorAll('th, td'));
+                  for (var c = 0; c < cells.length; c++) {
+                    var hTxt = (cells[c].innerText || '').trim().toLowerCase();
+                    if (hTxt.indexOf('current') !== -1 && hTxt.indexOf('booking') === -1) {
+                      currCol = c;
+                      headerRowIdx = r;
+                    }
+                    if (hTxt.indexOf('coach') !== -1 || hTxt.indexOf('berth') !== -1) {
+                      coachCol = c;
+                    }
+                  }
+                  if (currCol !== -1) break;
+                }
+                if (currCol !== -1) {
+                  for (var dr = headerRowIdx + 1; dr < rows.length; dr++) {
+                    var dCells = Array.from(rows[dr].querySelectorAll('td, th'));
+                    if (dCells.length > currCol) {
+                      var val = (dCells[currCol].innerText || '').replace(/\s+/g, ' ').trim();
+                      if (coachCol !== -1 && coachCol !== currCol && dCells.length > coachCol) {
+                        var coachVal = (dCells[coachCol].innerText || '').replace(/\s+/g, ' ').trim();
+                        if (coachVal && !/^[-—n\/a]+$/i.test(coachVal) && val.indexOf(coachVal) === -1) {
+                          val = val + ' ' + coachVal;
+                        }
+                      }
+                      if (statusRe.test(val)) currentStatuses.push(val);
+                    }
+                  }
+                  if (currentStatuses.length > 0) break;
+                }
+              }
+
+              // Method 2: Card/Div layout where elements carry explicit "Current Status" label
+              if (currentStatuses.length === 0) {
+                var allEls = Array.from(document.querySelectorAll('div, span, p, th, td, label, dt'));
+                for (var i = 0; i < allEls.length; i++) {
+                  var el = allEls[i];
+                  if (el.children.length > 1) continue;
+                  var lbl = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                  if (lbl === 'current status' || lbl === 'current status:' || lbl === 'current') {
+                    var next = el.nextElementSibling;
+                    if (next) {
+                      var nTxt = (next.innerText || '').replace(/\s+/g, ' ').trim();
+                      if (statusRe.test(nTxt) && !/booking\s*status/i.test(nTxt)) {
+                        currentStatuses.push(nTxt);
+                        continue;
+                      }
+                    }
+                    var parent = el.parentElement;
+                    if (parent) {
+                      var pTxt = (parent.innerText || '').replace(/current\s*status\s*:?/i, '').replace(/\s+/g, ' ').trim();
+                      if (pTxt.length <= 45 && statusRe.test(pTxt) && !/booking\s*status/i.test(pTxt)) {
+                        currentStatuses.push(pTxt);
+                      }
+                    }
+                  }
+                }
+              }
+
               var txt = (document.body && document.body.innerText) ? document.body.innerText : '';
               return JSON.stringify({
                 url: location.href,
+                currentStatuses: currentStatuses,
                 text: txt.slice(0, 14000)
               });
             })();
         """.trimIndent()
 
         wv.evaluateJavascript(readScript) { raw ->
-            if (finished || raw == null || raw == "null") return@evaluateJavascript
+            if (captured || closed || raw == null || raw == "null") return@evaluateJavascript
             try {
-                // evaluateJavascript double-encodes string result
                 val unescaped = JSONObject("{\"v\":$raw}").getString("v")
                 val obj = JSONObject(unescaped)
                 val pageText = obj.optString("text", "")
+                val domArr = obj.optJSONArray("currentStatuses") ?: JSONArray()
 
-                if (looksLikePnrResult(pageText, pnr)) {
-                    finished = true
+                if (domArr.length() > 0 || looksLikePnrResult(pageText, pnr)) {
+                    captured = true
                     handler.removeCallbacks(pollRunnable)
-                    subtitleView?.text = "✓ Status captured — updating RailEQ…"
-                    progressBar?.visibility = android.view.View.GONE
+                    progressBar?.visibility = View.GONE
+                    headerLayout?.setBackgroundColor(Color.parseColor("#166534"))
+                    subtitleView?.setTextColor(Color.parseColor("#DCFCE7"))
+                    subtitleView?.text = "✓ Current status captured — updated RailEQ"
+                    if (!autoClose) {
+                        closeBtn?.text = "Done ✓"
+                    }
 
                     val payload = JSONObject().apply {
                         put("ok", true)
+                        put("phase", "captured")
                         put("eqId", eqId)
                         put("pnr", pnr)
                         put("pageText", pageText)
+                        put("currentStatuses", domArr)
                     }
-                    onResult(payload)
+                    onEvent(payload)
 
-                    if (autoClose) {
-                        handler.postDelayed({ dismissInternal() }, 550L)
+                    if (autoClose && !pausedByUser) {
+                        handler.postDelayed(autoAdvanceRunnable, 1500L)
                     }
                 }
             } catch (_: Exception) {
@@ -277,23 +422,25 @@ class PnrCheckerDialog(
     }
 
     fun cancel() {
-        finishWithError("cancelled")
+        emitClosed(ok = false, reason = "cancelled")
     }
 
-    private fun finishWithError(reason: String) {
-        if (finished) {
+    private fun emitClosed(ok: Boolean, reason: String) {
+        if (closed) {
             dismissInternal()
             return
         }
-        finished = true
+        closed = true
         handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(autoAdvanceRunnable)
         val payload = JSONObject().apply {
-            put("ok", false)
+            put("ok", ok)
+            put("phase", "closed")
             put("eqId", eqId)
             put("pnr", pnr)
             put("reason", reason)
         }
-        onResult(payload)
+        onEvent(payload)
         dismissInternal()
     }
 

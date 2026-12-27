@@ -234,6 +234,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun updatePnrDialogStatus(summaryText: String) {
+            runOnUiThread {
+                activePnrDialog?.updateCapturedBanner(summaryText)
+            }
+        }
+
+        @JavascriptInterface
         fun openExternal(url: String) {
             runOnUiThread { openExternalIntent(url) }
         }

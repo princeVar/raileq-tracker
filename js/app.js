@@ -38,6 +38,7 @@ let toastTimer = null;
 
 // Native PNR Checker / Batch Loop state
 let activePnrCheckResolver = null;
+let activePnrLastResult = null;
 let activeCheckingEqId = null;
 let batchRunning = false;
 let batchAbort = false;
@@ -243,6 +244,7 @@ async function applyParsedPnrToEq(eqId, parsed) {
 function triggerNativePnrCheck(pnr, eqId, autoCloseOnCapture = true) {
   return new Promise((resolve) => {
     activeCheckingEqId = eqId;
+    activePnrLastResult = null;
     activePnrCheckResolver = resolve;
     renderAll();
     try {
@@ -255,36 +257,53 @@ function triggerNativePnrCheck(pnr, eqId, autoCloseOnCapture = true) {
   });
 }
 
-// Native Android callback invoked by PnrCheckerDialog.kt
+// Native Android callback invoked by PnrCheckerDialog.kt (phase = 'captured' | 'closed')
 window.onNativePnrResult = async (payloadJson) => {
-  const resolver = activePnrCheckResolver;
-  activePnrCheckResolver = null;
-  activeCheckingEqId = null;
-
   let payload = payloadJson;
   if (typeof payloadJson === 'string') {
     try {
       payload = JSON.parse(payloadJson);
     } catch {
-      payload = { ok: false, reason: 'parse_error' };
+      payload = { ok: false, phase: 'closed', reason: 'parse_error' };
     }
   }
 
-  if (payload && payload.ok && payload.pageText && payload.eqId) {
-    const parsed = parsePnrPageText(payload.pageText, payload.pnr || '');
+  const phase = payload?.phase || (payload?.ok ? 'captured' : 'closed');
+
+  if (phase === 'captured' && payload.ok && payload.eqId) {
+    const domCurrent = Array.isArray(payload.currentStatuses) ? payload.currentStatuses : [];
+    const parsed = parsePnrPageText(payload.pageText || '', payload.pnr || '', domCurrent);
     if (parsed.recognized) {
       const outcome = await applyParsedPnrToEq(payload.eqId, parsed);
+      activePnrLastResult = { ok: true, parsed, outcome };
       renderAll();
-      if (resolver) resolver({ ok: true, parsed, outcome });
-      else showToast(`PNR ${payload.pnr}: ${parsed.summary}`, 3400);
+      const statusLabel = STATUS_META[outcome.eq?.status]?.label || 'Checked';
+      const bannerText = `✓ ${statusLabel} · ${parsed.summary}`;
+      if (isNativeAndroid() && typeof window.RailEQNative.updatePnrDialogStatus === 'function') {
+        window.RailEQNative.updatePnrDialogStatus(bannerText);
+      }
+      showToast(`PNR ${payload.pnr}: ${parsed.summary}`, 3200);
       return;
     }
   }
 
-  renderAll();
-  if (resolver) resolver({ ok: false, reason: payload?.reason || 'cancelled' });
-  else if (payload?.reason && payload.reason !== 'closed_by_user') {
-    showToast('Could not read PNR status automatically — update manually if seen');
+  if (phase === 'closed') {
+    const resolver = activePnrCheckResolver;
+    const capturedResult = activePnrLastResult;
+    activePnrCheckResolver = null;
+    activePnrLastResult = null;
+    activeCheckingEqId = null;
+    renderAll();
+
+    if (resolver) {
+      if (capturedResult && payload?.reason !== 'closed_by_user') {
+        resolver(capturedResult);
+      } else if (capturedResult && payload?.reason === 'closed_by_user') {
+        resolver({ ...capturedResult, stopBatch: true });
+      } else {
+        resolver({ ok: false, reason: payload?.reason || 'closed_by_user' });
+      }
+    }
   }
 };
 
@@ -321,7 +340,8 @@ async function checkSingleEQStatus(eqId) {
   }
 
   if (isNativeAndroid()) {
-    const res = await triggerNativePnrCheck(pnr, eq.id, true);
+    // Keep ConfirmTkt window open so the officer can view full details and close when ready
+    const res = await triggerNativePnrCheck(pnr, eq.id, false);
     if (res.ok && res.parsed) {
       showToast(`PNR ${pnr}: ${res.parsed.summary}`, 3500);
     }
@@ -378,6 +398,10 @@ async function checkAllPendingStatuses() {
       if (res.parsed.suggestedStatus === 'done' || res.parsed.suggestedStatus === 'partial') confirmed++;
       else stillPending++;
       $('batchSubText').textContent = `PNR ${pnr} → ${res.parsed.summary}`;
+      if (res.stopBatch) {
+        batchAbort = true;
+        break;
+      }
     } else {
       failed++;
       if (res.reason === 'closed_by_user') {
