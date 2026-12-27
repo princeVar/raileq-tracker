@@ -222,70 +222,87 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun downloadAndInstallApk(apkUrl: String, versionName: String) {
-        Thread {
-            try {
-                postUpdateProgress(5, "Connecting to GitHub…")
-                var currentUrl = apkUrl
-                var conn: HttpURLConnection? = null
-                var hops = 0
-                while (hops < 6) {
-                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = false
-                        connectTimeout = 15_000
-                        readTimeout = 30_000
-                        setRequestProperty("User-Agent", "RailEQ-Android/$versionName")
-                    }
-                    val code = c.responseCode
-                    if (code in 300..399) {
-                        val loc = c.getHeaderField("Location")
-                        c.disconnect()
-                        if (loc.isNullOrBlank()) throw Exception("Redirect missing Location")
-                        currentUrl = URL(URL(currentUrl), loc).toString()
-                        hops++
-                        continue
-                    }
-                    if (code !in 200..299) {
-                        c.disconnect()
-                        throw Exception("HTTP $code downloading update")
-                    }
-                    conn = c
-                    break
-                }
+    private fun downloadFromUrl(startUrl: String, versionName: String, outFile: File) {
+        var currentUrl = startUrl
+        var conn: HttpURLConnection? = null
+        var hops = 0
+        while (hops < 6) {
+            val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 25_000
+                readTimeout = 45_000
+                setRequestProperty("User-Agent", "RailEQ-Android/$versionName")
+            }
+            val code = c.responseCode
+            if (code in 300..399) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) throw Exception("Redirect missing Location")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                hops++
+                continue
+            }
+            if (code !in 200..299) {
+                c.disconnect()
+                throw Exception("HTTP $code downloading update")
+            }
+            conn = c
+            break
+        }
 
-                val activeConn = conn ?: throw Exception("Too many redirects")
-                val totalLen = activeConn.contentLengthLong
-                val exportDir = File(cacheDir, "exports").apply { mkdirs() }
-                val outFile = File(exportDir, "RailEQ-update.apk")
+        val activeConn = conn ?: throw Exception("Too many redirects")
+        val totalLen = activeConn.contentLengthLong
 
-                activeConn.inputStream.use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        var downloaded = 0L
-                        var lastPct = -1
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read == -1) break
-                            output.write(buf, 0, read)
-                            downloaded += read
-                            if (totalLen > 0) {
-                                val pct = ((downloaded * 100) / totalLen).toInt().coerceIn(5, 99)
-                                if (pct != lastPct && (pct % 4 == 0 || pct >= 98)) {
-                                    lastPct = pct
-                                    postUpdateProgress(pct, "Downloading RailEQ v$versionName… $pct%")
-                                }
-                            }
+        activeConn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+                val buf = ByteArray(16 * 1024)
+                var downloaded = 0L
+                var lastPct = -1
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    output.write(buf, 0, read)
+                    downloaded += read
+                    if (totalLen > 0) {
+                        val pct = ((downloaded * 100) / totalLen).toInt().coerceIn(5, 99)
+                        if (pct != lastPct && (pct % 4 == 0 || pct >= 98)) {
+                            lastPct = pct
+                            postUpdateProgress(pct, "Downloading RailEQ v$versionName… $pct%")
                         }
                     }
                 }
-                activeConn.disconnect()
+            }
+        }
+        activeConn.disconnect()
+    }
 
+    private fun downloadAndInstallApk(apkUrl: String, versionName: String, fallbackUrl: String = "") {
+        Thread {
+            val exportDir = File(cacheDir, "exports").apply { mkdirs() }
+            val outFile = File(exportDir, "RailEQ-update.apk")
+            val candidates = listOf(apkUrl, fallbackUrl).filter { it.isNotBlank() }.distinct()
+
+            var lastError: Exception? = null
+            for ((idx, url) in candidates.withIndex()) {
+                try {
+                    val label = if (idx == 0) "Connecting to update server…" else "Primary timed out — trying backup mirror…"
+                    postUpdateProgress(5, label)
+                    downloadFromUrl(url, versionName, outFile)
+                    lastError = null
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+
+            if (lastError == null && outFile.exists() && outFile.length() > 100_000L) {
                 postUpdateProgress(100, "Download complete — opening installer…", done = true)
                 runOnUiThread {
                     launchApkInstaller(outFile)
                 }
-            } catch (e: Exception) {
-                postUpdateProgress(0, "Update failed: ${e.message}", done = true, error = true)
+            } else {
+                val msg = lastError?.message ?: "Incomplete APK download"
+                postUpdateProgress(0, "Update failed: $msg", done = true, error = true)
             }
         }.start()
     }
@@ -397,7 +414,12 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun downloadAndInstallUpdate(apkUrl: String, versionName: String) {
-            downloadAndInstallApk(apkUrl, versionName)
+            downloadAndInstallApk(apkUrl, versionName, "")
+        }
+
+        @JavascriptInterface
+        fun downloadAndInstallUpdateWithFallback(apkUrl: String, fallbackUrl: String, versionName: String) {
+            downloadAndInstallApk(apkUrl, versionName, fallbackUrl)
         }
 
         @JavascriptInterface

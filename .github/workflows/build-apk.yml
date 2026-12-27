@@ -1,4 +1,4 @@
-name: Build RailEQ Android APK
+name: Build RailEQ Android APK & Deploy Pages
 
 on:
   push:
@@ -7,6 +7,12 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
   build-apk:
@@ -71,10 +77,36 @@ jobs:
         run: |
           TAG="latest-apk"
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          NOTES="Direct Android APK build (Commit ${SHORT_SHA}). Includes datewise Pending agenda, official indianrail.gov.in PNR enquiry (auto-fills PNR, waits for CAPTCHA, reads Current Status), built-in Check for Updates installer, WhatsApp Share-to-RailEQ, 4-digit PIN lock, and Excel (.xlsx) / JSON backups."
+          NOTES="Direct Android APK build (Commit ${SHORT_SHA}). Includes datewise Pending agenda, official indianrail.gov.in PNR enquiry (auto-fills PNR, waits for CAPTCHA, reads Current Status), Duplicate PNR Alert, Notified tracker, and fast CDN Check for Updates."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" RailEQ.apk --clobber
             gh release edit "$TAG" --title "RailEQ Android App (Latest)" --notes "$NOTES"
           else
             gh release create "$TAG" RailEQ.apk --title "RailEQ Android App (Latest)" --notes "$NOTES"
           fi
+
+      - name: Assemble GitHub Pages bundle (PWA + RailEQ.apk on Fastly CDN)
+        run: |
+          mkdir -p _site
+          cp index.html manifest.webmanifest sw.js version.json .nojekyll RailEQ.apk _site/
+          cp -r css js assets _site/
+          ls -lh _site/
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy-pages:
+    needs: build-apk
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

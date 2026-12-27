@@ -1,6 +1,7 @@
 {
-  "versionCode": 6,
-  "versionName": "2.4.0",
-  "apkUrl": "https://github.com/princeVar/raileq-tracker/releases/latest/download/RailEQ.apk",
-  "notes": "Added live Duplicate PNR Alert with jump-to-existing entry and Notified checkmark tracker ('Yet to Inform Requester' queue on Home)."
+  "versionCode": 7,
+  "versionName": "2.4.1",
+  "apkUrl": "https://princevar.github.io/raileq-tracker/RailEQ.apk",
+  "fallbackApkUrl": "https://github.com/princeVar/raileq-tracker/releases/latest/download/RailEQ.apk",
+  "notes": "Fast CDN in-app APK updates (fixes github.com timeout on Indian mobile networks), plus Duplicate PNR Alert and Notified checkmark tracker."
 }

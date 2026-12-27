@@ -12,7 +12,7 @@ import { parseWhatsAppEQ } from './parser.js';
 import { parsePnrPageText } from './pnr-parser.js';
 import { buildCsvString, buildEQWorkbookBytes } from './xlsx-export.js';
 
-const APP_VERSION = { versionCode: 6, versionName: '2.4.0' };
+const APP_VERSION = { versionCode: 7, versionName: '2.4.1' };
 const VERSION_CHECK_URL = 'https://princevar.github.io/raileq-tracker/version.json';
 const INDIANRAIL_PNR_URL = 'https://www.indianrail.gov.in/enquiry/PNR/PnrEnquiry.html';
 
@@ -422,8 +422,9 @@ async function checkForAppUpdates() {
 
   statusEl.classList.remove('hidden');
   statusEl.style.color = 'var(--text-secondary)';
-  statusEl.textContent = 'Checking GitHub for updates…';
+  statusEl.textContent = 'Checking for updates…';
   installBtn.classList.add('hidden');
+  $('openUpdateBrowserBtn').classList.add('hidden');
   progWrap.classList.add('hidden');
   checkBtn.disabled = true;
 
@@ -459,17 +460,23 @@ async function checkForAppUpdates() {
 function startInstallUpdate() {
   if (!pendingUpdateInfo || !pendingUpdateInfo.apkUrl) return;
   const apkUrl = pendingUpdateInfo.apkUrl;
+  const fallbackUrl = pendingUpdateInfo.fallbackApkUrl || '';
   const verName = pendingUpdateInfo.versionName || 'latest';
 
-  if (isNativeAndroid() && typeof window.RailEQNative.downloadAndInstallUpdate === 'function') {
+  if (isNativeAndroid()) {
     $('updateProgressWrap').classList.remove('hidden');
     $('updateProgressFill').style.width = '5%';
     $('updateStatusText').classList.remove('hidden');
     $('updateStatusText').style.color = 'var(--text-secondary)';
     $('updateStatusText').textContent = `Downloading RailEQ v${verName}…`;
+    $('openUpdateBrowserBtn').classList.add('hidden');
     $('installUpdateBtn').disabled = true;
     $('checkUpdatesBtn').disabled = true;
-    window.RailEQNative.downloadAndInstallUpdate(apkUrl, verName);
+    if (typeof window.RailEQNative.downloadAndInstallUpdateWithFallback === 'function') {
+      window.RailEQNative.downloadAndInstallUpdateWithFallback(apkUrl, fallbackUrl, verName);
+    } else if (typeof window.RailEQNative.downloadAndInstallUpdate === 'function') {
+      window.RailEQNative.downloadAndInstallUpdate(apkUrl, verName);
+    }
     return;
   }
 
@@ -493,7 +500,10 @@ window.onNativeUpdateProgress = (payloadJson) => {
   if (info.done) {
     $('installUpdateBtn').disabled = false;
     $('checkUpdatesBtn').disabled = false;
-    if (info.error) progWrap.classList.add('hidden');
+    if (info.error) {
+      progWrap.classList.add('hidden');
+      $('openUpdateBrowserBtn').classList.remove('hidden');
+    }
   }
 };
 
@@ -1954,6 +1964,9 @@ function bindEvents() {
   $('loadSampleBtn').addEventListener('click', handleLoadSampleData);
   $('checkUpdatesBtn').addEventListener('click', checkForAppUpdates);
   $('installUpdateBtn').addEventListener('click', startInstallUpdate);
+  $('openUpdateBrowserBtn').addEventListener('click', () => {
+    if (pendingUpdateInfo?.apkUrl) openExternal(pendingUpdateInfo.apkUrl);
+  });
   $('wipeAllBtn').addEventListener('click', async () => {
     if (!confirm('Wipe ALL EQ records and contacts from this device?')) return;
     const theme = state.settings.theme;
