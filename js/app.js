@@ -12,9 +12,23 @@ import { parseWhatsAppEQ } from './parser.js';
 import { parsePnrPageText } from './pnr-parser.js';
 import { buildCsvString, buildEQWorkbookBytes } from './xlsx-export.js';
 
-const APP_VERSION = { versionCode: 5, versionName: '2.3.0' };
+const APP_VERSION = { versionCode: 6, versionName: '2.4.0' };
 const VERSION_CHECK_URL = 'https://princevar.github.io/raileq-tracker/version.json';
 const INDIANRAIL_PNR_URL = 'https://www.indianrail.gov.in/enquiry/PNR/PnrEnquiry.html';
+
+function isResolvedStatus(status) {
+  return status === 'done' || status === 'partial' || status === 'not_done';
+}
+
+function findDuplicatePnr(rawPnr, excludeEqId = '') {
+  const digits = String(rawPnr || '').replace(/\D/g, '');
+  if (digits.length !== 10) return null;
+  return (
+    state.eqs.find(
+      (e) => e.id !== excludeEqId && String(e.pnr || '').replace(/\D/g, '') === digits
+    ) || null
+  );
+}
 
 const STATUS_META = {
   recommended: { label: 'Pending', cls: 'status-recommended' },
@@ -238,6 +252,10 @@ async function applyParsedPnrToEq(eqId, parsed) {
   let statusChanged = false;
   if (parsed.suggestedStatus && parsed.suggestedStatus !== eq.status) {
     eq.status = parsed.suggestedStatus;
+    if (isResolvedStatus(eq.status)) {
+      eq.notified = false;
+      eq.notifiedAt = '';
+    }
     eq.updatedAt = new Date().toISOString();
     statusChanged = true;
   }
@@ -479,9 +497,19 @@ window.onNativeUpdateProgress = (payloadJson) => {
   }
 };
 
-/* ==================== WHATSAPP REPLY HELPER ==================== */
+/* ==================== WHATSAPP REPLY & NOTIFIED TRACKER ==================== */
 
-function openWhatsAppStatus(eq) {
+async function markEqNotified(eqId, value = true) {
+  const eq = state.eqs.find((e) => e.id === eqId);
+  if (!eq) return;
+  eq.notified = Boolean(value);
+  eq.notifiedAt = value ? new Date().toISOString() : '';
+  await persist();
+  renderAll();
+  showToast(value ? 'Marked as informed ✓' : 'Marked as not yet informed');
+}
+
+async function openWhatsAppStatus(eq) {
   const contact = getContactById(eq.contactId);
   const phone = (contact?.phone || '').replace(/\D/g, '');
   const pnrTxt = eq.pnr ? `PNR ${eq.pnr}` : 'your EQ request';
@@ -497,11 +525,18 @@ function openWhatsAppStatus(eq) {
     statusLine = `EQ recommendation submitted for ${pnrTxt}${trainTxt}. Will update after charting.`;
   }
 
+  if (isResolvedStatus(eq.status) && !eq.notified) {
+    eq.notified = true;
+    eq.notifiedAt = new Date().toISOString();
+    await persist();
+    renderAll();
+  }
+
   if (phone.length >= 10) {
     const intl = phone.length === 10 ? `91${phone}` : phone;
     openExternal(`https://wa.me/${intl}?text=${encodeURIComponent(statusLine)}`);
   } else if (navigator.clipboard) {
-    navigator.clipboard.writeText(statusLine).then(() => showToast('WhatsApp update copied'));
+    navigator.clipboard.writeText(statusLine).then(() => showToast('WhatsApp update copied & marked informed ✓'));
   } else {
     showToast(statusLine, 4000);
   }
@@ -531,20 +566,35 @@ function renderCompactEQCard(eq) {
     ? `<div class="live-chip ${eq.status === 'done' ? 'cnf' : ''}">● ${esc(eq.liveStatus)}</div>`
     : '';
 
-  const actionBar =
-    eq.status === 'recommended'
-      ? `
-        <div class="eq-row-bar">
-          ${
-            hasValidPnr
-              ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}">${isChecking ? '⏳ Checking…' : '🔍 Check Status'}</button>`
-              : ''
-          }
-          <button class="act-btn done" data-resolve-eq="${esc(eq.id)}" data-new-status="done">✓ Done</button>
-          <button class="act-btn compact-icon" data-toggle-expand="${esc(eq.id)}" aria-label="More options">${isExpanded ? '▴' : '⋯'}</button>
-        </div>
-      `
-      : '';
+  const resolved = isResolvedStatus(eq.status);
+  const notifiedBadgeHtml = resolved
+    ? (eq.notified
+        ? `<div class="informed-pill">✓ Informed</div>`
+        : `<div class="unnotified-pill">💬 Not yet informed</div>`)
+    : '';
+
+  let actionBar = '';
+  if (eq.status === 'recommended') {
+    actionBar = `
+      <div class="eq-row-bar">
+        ${
+          hasValidPnr
+            ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}">${isChecking ? '⏳ Checking…' : '🔍 Check Status'}</button>`
+            : ''
+        }
+        <button class="act-btn done" data-resolve-eq="${esc(eq.id)}" data-new-status="done">✓ Done</button>
+        <button class="act-btn compact-icon" data-toggle-expand="${esc(eq.id)}" aria-label="More options">${isExpanded ? '▴' : '⋯'}</button>
+      </div>
+    `;
+  } else if (resolved && !eq.notified) {
+    actionBar = `
+      <div class="eq-row-bar">
+        <button class="act-btn wa" data-wa-eq="${esc(eq.id)}">💬 Notify on WA</button>
+        <button class="act-btn done" data-mark-notified="${esc(eq.id)}" data-notified-val="1">✓ Informed</button>
+        <button class="act-btn compact-icon" data-toggle-expand="${esc(eq.id)}" aria-label="More options">${isExpanded ? '▴' : '⋯'}</button>
+      </div>
+    `;
+  }
 
   return `
     <article class="eq-row-card ${isOverdue ? 'overdue' : ''} ${isExpanded ? 'expanded' : ''} ${isChecking ? 'checking' : ''}" data-eq-card="${esc(eq.id)}">
@@ -555,6 +605,7 @@ function renderCompactEQCard(eq) {
         </div>
         <div class="eq-row-sub">${subParts.join('<span class="dot-sep">·</span>') || '<span class="muted">No ticket details</span>'}</div>
         ${liveHtml}
+        ${notifiedBadgeHtml}
       </div>
 
       ${actionBar}
@@ -573,6 +624,11 @@ function renderCompactEQCard(eq) {
                 <button class="act-btn notdone" data-resolve-eq="${esc(eq.id)}" data-new-status="not_done">✕ Not Done</button>
               `
               : `<button class="act-btn wa" data-wa-eq="${esc(eq.id)}">💬 WA Update</button>`
+          }
+          ${
+            resolved && eq.notified
+              ? `<button class="act-btn" data-mark-notified="${esc(eq.id)}" data-notified-val="0">↺ Mark Unnotified</button>`
+              : ''
           }
           ${hasValidPnr && eq.status !== 'recommended' ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}">🔍 Re-check</button>` : ''}
           <button class="act-btn" data-edit-eq="${esc(eq.id)}">✎ Edit</button>
@@ -682,7 +738,11 @@ function renderHome() {
     b.classList.toggle('active', b.dataset.homeMode === homeMode);
   });
 
+  const unnotifiedEl = $('unnotifiedSection');
+
   if (!state.eqs.length) {
+    unnotifiedEl.classList.add('hidden');
+    unnotifiedEl.innerHTML = '';
     $('datewiseAgenda').innerHTML = `
       <div class="empty-state">
         <h3>Clean &amp; Ready</h3>
@@ -710,11 +770,34 @@ function renderHome() {
         <p>No pending EQs waiting for confirmation. Switch to <strong>All Dates</strong> to review your datewise register.</p>
       </div>
     `;
-    return;
+  } else {
+    // Pending view: earliest journey dates first (overdue/today at top!). All dates view: newest dates first.
+    $('datewiseAgenda').innerHTML = renderDatewiseGroups(list, { ascending: homeMode === 'pending' });
   }
 
-  // Pending view: earliest journey dates first (overdue/today at top!). All dates view: newest dates first.
-  $('datewiseAgenda').innerHTML = renderDatewiseGroups(list, { ascending: homeMode === 'pending' });
+  // On Pending view, show resolved EQs awaiting WhatsApp/Phone update so officer never forgets to inform
+  const unnotifiedList =
+    homeMode === 'pending'
+      ? state.eqs
+          .filter((e) => isResolvedStatus(e.status) && !e.notified)
+          .sort((a, b) => (b.updatedAt || b.journeyDate || '').localeCompare(a.updatedAt || a.journeyDate || ''))
+      : [];
+
+  if (unnotifiedList.length) {
+    unnotifiedEl.classList.remove('hidden');
+    unnotifiedEl.innerHTML = `
+      <div class="unnotified-header">
+        <span class="unnotified-title">
+          💬 Yet to Inform Requester
+          <span class="date-badge overdue">${unnotifiedList.length}</span>
+        </span>
+      </div>
+      ${unnotifiedList.map((e) => renderCompactEQCard(e)).join('')}
+    `;
+  } else {
+    unnotifiedEl.classList.add('hidden');
+    unnotifiedEl.innerHTML = '';
+  }
 }
 
 function renderLedger() {
@@ -991,6 +1074,34 @@ function setEqStatusPill(val) {
   });
 }
 
+function checkDuplicatePnrUI() {
+  const alertEl = $('duplicatePnrAlert');
+  if (!alertEl) return;
+  const pnr = $('eqPnr').value.replace(/\D/g, '');
+  const currentId = $('eqId').value.trim();
+  const dup = findDuplicatePnr(pnr, currentId);
+
+  if (!dup) {
+    alertEl.classList.add('hidden');
+    alertEl.innerHTML = '';
+    return;
+  }
+
+  const dupContact = getContactById(dup.contactId);
+  const dupName = dupContact ? dupContact.name : (dup.contactNameSnapshot || 'Unknown');
+  const dupStatus = STATUS_META[dup.status]?.label || dup.status;
+  const dupDate = dup.journeyDate ? formatDateShort(dup.journeyDate) : 'no date';
+
+  alertEl.classList.remove('hidden');
+  alertEl.innerHTML = `
+    <div class="dup-alert-head">⚠️ Duplicate PNR (${esc(pnr)}) Already Logged</div>
+    <div>Already requested by <strong>${esc(dupName)}</strong> · ${esc(dupDate)} · <strong>${esc(dupStatus)}</strong>${dup.trainNo ? ` · Train ${esc(dup.trainNo)}` : ''}.</div>
+    <div class="dup-alert-actions">
+      <button type="button" class="dup-open-btn" data-open-dup-eq="${esc(dup.id)}">Open Existing Entry</button>
+    </div>
+  `;
+}
+
 function openEQModal({ eqId = '', preselectContactId = '' } = {}) {
   const isEdit = Boolean(eqId);
   const existing = isEdit ? state.eqs.find((e) => e.id === eqId) : null;
@@ -1044,6 +1155,7 @@ function openEQModal({ eqId = '', preselectContactId = '' } = {}) {
   }
 
   $('contactAutocomplete').classList.remove('open');
+  checkDuplicatePnrUI();
   openModal('eqModal');
 }
 
@@ -1073,6 +1185,7 @@ function runSmartParse(rawText) {
   $('parseStatus').textContent = foundLabels.length
     ? `✓ Auto-filled: ${foundLabels.join(' · ')}`
     : rawText.trim() ? 'No standard PNR/Train pattern detected — fill manually below.' : '';
+  checkDuplicatePnrUI();
 }
 
 function renderContactAutocomplete() {
@@ -1128,10 +1241,21 @@ async function handleSaveEQ(e) {
   }
 
   const eqId = $('eqId').value.trim();
+  const cleanPnr = $('eqPnr').value.replace(/\D/g, '').slice(0, 10);
+  const dup = findDuplicatePnr(cleanPnr, eqId);
+  if (dup) {
+    const dupContact = getContactById(dup.contactId);
+    const dupName = dupContact ? dupContact.name : (dup.contactNameSnapshot || 'Unknown');
+    const dupStatus = STATUS_META[dup.status]?.label || dup.status;
+    if (!confirm(`Duplicate PNR Alert!\n\nPNR ${cleanPnr} is already logged for ${dupName} (${dupStatus}).\n\nSave a duplicate entry anyway?`)) {
+      return;
+    }
+  }
+
   const payload = {
     contactId,
     contactNameSnapshot: contact.name,
-    pnr: $('eqPnr').value.replace(/\D/g, '').slice(0, 10),
+    pnr: cleanPnr,
     trainNo: $('eqTrainNo').value.replace(/\D/g, '').slice(0, 5),
     journeyDate: $('eqJourneyDate').value || todayIso(),
     travelClass: $('eqClass').value,
@@ -1149,9 +1273,12 @@ async function handleSaveEQ(e) {
     if (idx !== -1) {
       const prev = state.eqs[idx];
       const clearLive = prev.pnr !== payload.pnr || prev.status !== payload.status;
+      const statusChanged = prev.status !== payload.status;
       state.eqs[idx] = {
         ...prev,
         ...payload,
+        notified: statusChanged ? false : Boolean(prev.notified),
+        notifiedAt: statusChanged ? '' : (prev.notifiedAt || ''),
         liveStatus: clearLive ? '' : (prev.liveStatus || ''),
         lastCheckedAt: clearLive ? '' : (prev.lastCheckedAt || ''),
         updatedAt: new Date().toISOString()
@@ -1159,7 +1286,7 @@ async function handleSaveEQ(e) {
     }
     showToast('EQ updated');
   } else {
-    state.eqs.unshift({ id: uid('eq'), ...payload, createdAt: new Date().toISOString() });
+    state.eqs.unshift({ id: uid('eq'), ...payload, notified: false, notifiedAt: '', createdAt: new Date().toISOString() });
     showToast(`Logged EQ for ${contact.name}`);
   }
 
@@ -1172,9 +1299,12 @@ async function handleQuickResolveEQ(eqId, newStatus) {
   const eq = state.eqs.find((e) => e.id === eqId);
   if (!eq) return;
   eq.status = newStatus;
-  // Clear stale pre-resolution PNR chip when manually resolved
   if (newStatus !== 'recommended') {
     eq.liveStatus = '';
+  }
+  if (isResolvedStatus(newStatus)) {
+    eq.notified = false;
+    eq.notifiedAt = '';
   }
   eq.updatedAt = new Date().toISOString();
   await persist();
@@ -1377,13 +1507,15 @@ async function exportXlsx() {
 function exportCsv() {
   const contactMap = new Map(state.contacts.map((c) => [c.id, c]));
   const rows = [
-    ['Logged Date', 'Obliged Person', 'Designation', 'Org', 'City', 'PNR', 'Train No', 'Journey Date', 'Class', 'Pax', 'Route', 'Passenger', 'Channel', 'Helped By', 'Status', 'Live Status', 'Notes'],
+    ['Logged Date', 'Obliged Person', 'Designation', 'Org', 'City', 'PNR', 'Train No', 'Journey Date', 'Class', 'Pax', 'Route', 'Passenger', 'Channel', 'Helped By', 'Status', 'Notified', 'Live Status', 'Notes'],
     ...state.eqs.map((e) => {
       const c = contactMap.get(e.contactId);
       return [
         toLocalIsoDate(e.createdAt), c?.name || e.contactNameSnapshot || '', c?.designation || '', c?.org || '', c?.city || '',
         e.pnr || '', e.trainNo || '', e.journeyDate || '', e.travelClass || '', e.paxCount || 1, e.route || '',
-        e.passengerName || '', e.channel || '', e.helpedBy || '', e.status || '', e.liveStatus || '', e.notes || ''
+        e.passengerName || '', e.channel || '', e.helpedBy || '', e.status || '',
+        isResolvedStatus(e.status) ? (e.notified ? 'Yes' : 'No') : '',
+        e.liveStatus || '', e.notes || ''
       ];
     })
   ];
@@ -1618,7 +1750,21 @@ function bindEvents() {
     if (resolveBtn) { e.stopPropagation(); await handleQuickResolveEQ(resolveBtn.dataset.resolveEq, resolveBtn.dataset.newStatus); return; }
 
     const waBtn = e.target.closest('[data-wa-eq]');
-    if (waBtn) { e.stopPropagation(); const eq = state.eqs.find((x) => x.id === waBtn.dataset.waEq); if (eq) openWhatsAppStatus(eq); return; }
+    if (waBtn) { e.stopPropagation(); const eq = state.eqs.find((x) => x.id === waBtn.dataset.waEq); if (eq) await openWhatsAppStatus(eq); return; }
+
+    const markNotifiedBtn = e.target.closest('[data-mark-notified]');
+    if (markNotifiedBtn) {
+      e.stopPropagation();
+      await markEqNotified(markNotifiedBtn.dataset.markNotified, markNotifiedBtn.dataset.notifiedVal === '1');
+      return;
+    }
+
+    const openDupBtn = e.target.closest('[data-open-dup-eq]');
+    if (openDupBtn) {
+      e.stopPropagation();
+      openEQModal({ eqId: openDupBtn.dataset.openDupEq });
+      return;
+    }
 
     const editEqBtn = e.target.closest('[data-edit-eq]');
     if (editEqBtn) { e.stopPropagation(); closeModal('profileModal'); openEQModal({ eqId: editEqBtn.dataset.editEq }); return; }
@@ -1660,8 +1806,9 @@ function bindEvents() {
     if (personCard) openProfileModal(personCard.dataset.openProfile);
   });
 
-  // WhatsApp Smart Paste
+  // WhatsApp Smart Paste & live Duplicate PNR check
   $('waRawInput').addEventListener('input', (e) => runSmartParse(e.target.value));
+  $('eqPnr').addEventListener('input', checkDuplicatePnrUI);
   $('clipboardPasteBtn').addEventListener('click', async () => {
     try {
       const text = await navigator.clipboard.readText();

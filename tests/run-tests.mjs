@@ -335,11 +335,11 @@ console.log('Running RailEQ automated tests...\n');
   console.log('✓ Test 21 passed: Short DD/MM date, 5xxxx train, lowercase route, and adults pax');
 }
 
-// Test 22 (Regression): XLSX strips illegal XML control characters & includes Live PNR Status
+// Test 22 (Regression): XLSX strips illegal XML control characters & includes Notified + Live PNR Status
 {
   const bytes = buildEQWorkbookBytes({
     contacts: [{ id: '1', name: 'Test\x00\x0bUser' }],
-    eqs: [{ id: 'e1', contactId: '1', pnr: '8241928374', status: 'done', liveStatus: '1 CNF (B2/34)', notes: 'Hi\x1fThere' }],
+    eqs: [{ id: 'e1', contactId: '1', pnr: '8241928374', status: 'done', notified: true, liveStatus: '1 CNF (B2/34)', notes: 'Hi\x1fThere' }],
     favorsTaken: []
   });
   const text = new TextDecoder().decode(bytes);
@@ -348,9 +348,11 @@ console.log('Running RailEQ automated tests...\n');
   assert.equal(text.includes('Test\x00'), false);
   assert.equal(text.includes('Test\x0b'), false);
   assert.equal(text.includes('Hi\x1f'), false);
+  assert.ok(text.includes('Notified'));
+  assert.ok(text.includes('Yes'));
   assert.ok(text.includes('Live PNR Status'));
   assert.ok(text.includes('1 CNF (B2/34)'));
-  console.log('✓ Test 22 passed: XLSX strips illegal XML control chars & exports Live PNR Status');
+  console.log('✓ Test 22 passed: XLSX strips illegal XML control chars & exports Notified + Live PNR Status');
 }
 
 // Test 23: Official indianrail.gov.in spaced slash format ("CNF  /B2  /34  /    LB") & Flushed PNR

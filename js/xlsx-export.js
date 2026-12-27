@@ -293,6 +293,7 @@ export function buildEQWorkbookBytes(data) {
       'Channel',
       'Helped By (Colleague)',
       'Status',
+      'Notified',
       'Live PNR Status',
       'Notes'
     ],
@@ -313,6 +314,7 @@ export function buildEQWorkbookBytes(data) {
         e.channel || 'Own Division',
         e.helpedBy || '',
         e.status || 'recommended',
+        ['done', 'partial', 'not_done'].includes(e.status) ? (e.notified ? 'Yes' : 'No') : '',
         e.liveStatus || '',
         e.notes || ''
       ];
@@ -381,7 +383,7 @@ export function buildEQWorkbookBytes(data) {
     {
       name: 'EQ Ledger',
       rows: ledgerRows,
-      widths: [13, 22, 24, 22, 14, 10, 13, 8, 6, 16, 20, 16, 18, 13, 26, 30]
+      widths: [13, 22, 24, 22, 14, 10, 13, 8, 6, 16, 20, 16, 18, 13, 10, 26, 30]
     },
     {
       name: 'People Goodwill Bank',

@@ -285,6 +285,7 @@ export function buildSampleData() {
       channel: 'Own Division',
       helpedBy: '',
       status: 'done',
+      notified: false,
       notes: 'Confirmed H1/B2 lower berth.',
       isSample: true,
       createdAt: new Date(Date.now() - 7 * 86400000).toISOString()
@@ -303,6 +304,7 @@ export function buildSampleData() {
       channel: 'Own Division',
       helpedBy: '',
       status: 'done',
+      notified: true,
       notes: 'Smooth confirmation.',
       isSample: true,
       createdAt: new Date(Date.now() - 19 * 86400000).toISOString()
@@ -321,6 +323,7 @@ export function buildSampleData() {
       channel: 'Via Colleague (Other Zone)',
       helpedBy: 'Rajeshwar Rao (Sr. DCM CR)',
       status: 'done',
+      notified: true,
       notes: 'Got cleared through Rajeshwar in CR.',
       isSample: true,
       createdAt: new Date(Date.now() - 12 * 86400000).toISOString()
@@ -339,6 +342,7 @@ export function buildSampleData() {
       channel: 'HQ Quota',
       helpedBy: '',
       status: 'partial',
+      notified: true,
       notes: '2 out of 4 berths confirmed in EQ.',
       isSample: true,
       createdAt: new Date(Date.now() - 25 * 86400000).toISOString()
@@ -357,6 +361,7 @@ export function buildSampleData() {
       channel: 'Own Division',
       helpedBy: '',
       status: 'not_done',
+      notified: true,
       notes: 'Heavy festival rush; VIP quota full.',
       isSample: true,
       createdAt: new Date(Date.now() - 15 * 86400000).toISOString()
@@ -375,6 +380,7 @@ export function buildSampleData() {
       channel: 'Own Division',
       helpedBy: '',
       status: 'done',
+      notified: true,
       notes: 'Reciprocal favor for Mumbai help.',
       isSample: true,
       createdAt: new Date(Date.now() - 9 * 86400000).toISOString()
