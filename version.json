@@ -1,0 +1,6 @@
+{
+  "versionCode": 5,
+  "versionName": "2.3.0",
+  "apkUrl": "https://github.com/princeVar/raileq-tracker/releases/latest/download/RailEQ.apk",
+  "notes": "Official indianrail.gov.in PNR enquiry (auto-fills PNR, waits for your CAPTCHA, reads Current Status), cleaner Pending screen, and built-in Check for Updates."
+}

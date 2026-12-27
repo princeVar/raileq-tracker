@@ -353,4 +353,22 @@ console.log('Running RailEQ automated tests...\n');
   console.log('✓ Test 22 passed: XLSX strips illegal XML control chars & exports Live PNR Status');
 }
 
-console.log('\nAll 22 automated tests passed!');
+// Test 23: Official indianrail.gov.in spaced slash format ("CNF  /B2  /34  /    LB") & Flushed PNR
+{
+  const res = parsePnrPageText(
+    'PNR Number: 8241928374\nCharting Status: CHART PREPARED',
+    '8241928374',
+    ['CNF  /B2  /34  /    LB', 'CNF  /B2  /35  /   MB']
+  );
+  assert.equal(res.recognized, true);
+  assert.equal(res.counts.cnf, 2);
+  assert.equal(res.suggestedStatus, 'done');
+  assert.deepEqual(res.berths, ['B2/34/LB', 'B2/35/MB']);
+
+  const flushed = parsePnrPageText('FLUSHED PNR / PNR NOT YET GENERATED', '8241928374', []);
+  assert.equal(flushed.recognized, true);
+  assert.equal(flushed.invalid, true);
+  console.log('✓ Test 23 passed: Official indianrail.gov.in spaced slashes & Flushed PNR handled cleanly');
+}
+
+console.log('\nAll 23 automated tests passed!');

@@ -12,6 +12,10 @@ import { parseWhatsAppEQ } from './parser.js';
 import { parsePnrPageText } from './pnr-parser.js';
 import { buildCsvString, buildEQWorkbookBytes } from './xlsx-export.js';
 
+const APP_VERSION = { versionCode: 5, versionName: '2.3.0' };
+const VERSION_CHECK_URL = 'https://princevar.github.io/raileq-tracker/version.json';
+const INDIANRAIL_PNR_URL = 'https://www.indianrail.gov.in/enquiry/PNR/PnrEnquiry.html';
+
 const STATUS_META = {
   recommended: { label: 'Pending', cls: 'status-recommended' },
   done: { label: 'Done ✓', cls: 'status-done' },
@@ -36,12 +40,11 @@ let expandedEqIds = new Set();
 let currentPinBuffer = '';
 let toastTimer = null;
 
-// Native PNR Checker / Batch Loop state
+// Native PNR Checker & Self-Updater state
 let activePnrCheckResolver = null;
 let activePnrLastResult = null;
 let activeCheckingEqId = null;
-let batchRunning = false;
-let batchAbort = false;
+let pendingUpdateInfo = null;
 let contactAutoMatchedFromPaste = false;
 
 const $ = (id) => document.getElementById(id);
@@ -353,10 +356,6 @@ window.onNativeAppResumed = () => {
 };
 
 async function checkSingleEQStatus(eqId) {
-  if (batchRunning) {
-    showToast('Check All is already running');
-    return;
-  }
   const eq = state.eqs.find((e) => e.id === eqId);
   if (!eq) return;
   const pnr = (eq.pnr || '').replace(/\D/g, '');
@@ -366,7 +365,6 @@ async function checkSingleEQStatus(eqId) {
   }
 
   if (isNativeAndroid()) {
-    // Keep ConfirmTkt window open so the officer can view full details and close when ready
     const res = await triggerNativePnrCheck(pnr, eq.id, false);
     if (res.ok && res.parsed) {
       showToast(`PNR ${pnr}: ${res.parsed.summary}`, 3500);
@@ -374,82 +372,112 @@ async function checkSingleEQStatus(eqId) {
     return;
   }
 
-  // Web/PWA fallback: copy PNR + open ConfirmTkt pre-filled directly in browser
+  // Web/PWA fallback: copy PNR + open official Indian Railways PNR Enquiry
   try {
     if (navigator.clipboard) await navigator.clipboard.writeText(pnr);
   } catch {
     // Ignore clipboard failure
   }
-  showToast(`Opening ConfirmTkt for PNR ${pnr}…`);
-  openExternal(`https://www.confirmtkt.com/pnr-status/${pnr}`);
+  showToast(`PNR ${pnr} copied — paste on IndianRail & enter CAPTCHA`, 3500);
+  openExternal(INDIANRAIL_PNR_URL);
 }
 
-async function checkAllPendingStatuses() {
-  if (batchRunning) return;
-  const targets = state.eqs
-    .filter((e) => e.status === 'recommended' && (e.pnr || '').replace(/\D/g, '').length === 10)
-    .sort((a, b) => (a.journeyDate || '9999').localeCompare(b.journeyDate || '9999'));
+/* ==================== APP SELF-UPDATER (GITHUB RELEASES) ==================== */
 
-  if (!targets.length) {
-    showToast('No pending EQs with a 10-digit PNR to check');
-    return;
+function getInstalledVersion() {
+  if (isNativeAndroid() && typeof window.RailEQNative.getAppVersion === 'function') {
+    try {
+      const info = JSON.parse(window.RailEQNative.getAppVersion());
+      if (info && info.versionCode) return info;
+    } catch {
+      // Fallback below
+    }
   }
+  return APP_VERSION;
+}
 
-  if (!isNativeAndroid()) {
-    showToast('Install the Android APK for automated Check All Status; opening first PNR on ConfirmTkt…', 3800);
-    await checkSingleEQStatus(targets[0].id);
-    return;
-  }
+async function checkForAppUpdates() {
+  const statusEl = $('updateStatusText');
+  const installBtn = $('installUpdateBtn');
+  const checkBtn = $('checkUpdatesBtn');
+  const progWrap = $('updateProgressWrap');
 
-  batchRunning = true;
-  batchAbort = false;
-  $('batchCheckBar').classList.remove('hidden');
-  $('checkAllPendingBtn').disabled = true;
+  statusEl.classList.remove('hidden');
+  statusEl.style.color = 'var(--text-secondary)';
+  statusEl.textContent = 'Checking GitHub for updates…';
+  installBtn.classList.add('hidden');
+  progWrap.classList.add('hidden');
+  checkBtn.disabled = true;
 
-  let confirmed = 0;
-  let stillPending = 0;
-  let failed = 0;
+  try {
+    const res = await fetch(`${VERSION_CHECK_URL}?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const remote = await res.json();
+    const local = getInstalledVersion();
 
-  for (let i = 0; i < targets.length; i++) {
-    if (batchAbort) break;
-    const eq = targets[i];
-    const pnr = eq.pnr.replace(/\D/g, '');
-    const pct = Math.round(((i) / targets.length) * 100);
-    $('batchProgressText').textContent = `Checking ${i + 1} of ${targets.length}`;
-    $('batchProgressFill').style.width = `${Math.max(8, pct)}%`;
-    $('batchSubText').textContent = `PNR ${pnr} (${eq.contactNameSnapshot || 'EQ'})…`;
-
-    const res = await triggerNativePnrCheck(pnr, eq.id, true);
-    if (res.ok && res.parsed) {
-      if (res.parsed.suggestedStatus === 'done' || res.parsed.suggestedStatus === 'partial') confirmed++;
-      else stillPending++;
-      $('batchSubText').textContent = `PNR ${pnr} → ${res.parsed.summary}`;
-      if (res.stopBatch) {
-        batchAbort = true;
-        break;
-      }
+    if (Number(remote.versionCode) > Number(local.versionCode)) {
+      pendingUpdateInfo = remote;
+      statusEl.style.color = 'var(--done-text)';
+      statusEl.textContent = `New version v${remote.versionName} available! ${remote.notes || ''}`.trim();
+      installBtn.classList.remove('hidden');
+      installBtn.textContent = `⬇ Update to v${remote.versionName}`;
     } else {
-      failed++;
-      if (res.reason === 'closed_by_user') {
-        batchAbort = true;
-        break;
+      pendingUpdateInfo = null;
+      statusEl.style.color = 'var(--done-text)';
+      statusEl.textContent = `✓ You are on the latest version (v${local.versionName}).`;
+      if (!isNativeAndroid() && 'serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) reg.update().catch(() => {});
       }
     }
+  } catch {
+    statusEl.style.color = 'var(--notdone-text)';
+    statusEl.textContent = 'Could not check for updates. Check your internet connection.';
+  } finally {
+    checkBtn.disabled = false;
+  }
+}
 
-    // Polite 3.5s pause between PNRs so ConfirmTkt doesn't rate-limit
-    if (i < targets.length - 1 && !batchAbort) {
-      $('batchProgressFill').style.width = `${Math.round(((i + 1) / targets.length) * 100)}%`;
-      await new Promise((r) => setTimeout(r, 3500));
-    }
+function startInstallUpdate() {
+  if (!pendingUpdateInfo || !pendingUpdateInfo.apkUrl) return;
+  const apkUrl = pendingUpdateInfo.apkUrl;
+  const verName = pendingUpdateInfo.versionName || 'latest';
+
+  if (isNativeAndroid() && typeof window.RailEQNative.downloadAndInstallUpdate === 'function') {
+    $('updateProgressWrap').classList.remove('hidden');
+    $('updateProgressFill').style.width = '5%';
+    $('updateStatusText').classList.remove('hidden');
+    $('updateStatusText').style.color = 'var(--text-secondary)';
+    $('updateStatusText').textContent = `Downloading RailEQ v${verName}…`;
+    $('installUpdateBtn').disabled = true;
+    $('checkUpdatesBtn').disabled = true;
+    window.RailEQNative.downloadAndInstallUpdate(apkUrl, verName);
+    return;
   }
 
-  $('batchProgressFill').style.width = '100%';
-  batchRunning = false;
-  $('checkAllPendingBtn').disabled = false;
-  setTimeout(() => $('batchCheckBar').classList.add('hidden'), 1400);
-  renderAll();
-  showToast(`Done checking: ${confirmed} confirmed, ${stillPending} still waiting${failed ? `, ${failed} skipped` : ''}`, 4000);
+  openExternal(apkUrl);
 }
+
+window.onNativeUpdateProgress = (payloadJson) => {
+  let info = payloadJson;
+  if (typeof payloadJson === 'string') {
+    try { info = JSON.parse(payloadJson); } catch { return; }
+  }
+  const statusEl = $('updateStatusText');
+  const progWrap = $('updateProgressWrap');
+  const progFill = $('updateProgressFill');
+  statusEl.classList.remove('hidden');
+  progWrap.classList.remove('hidden');
+  progFill.style.width = `${Math.max(4, Number(info.percent || 0))}%`;
+  statusEl.textContent = info.message || '';
+  statusEl.style.color = info.error ? 'var(--notdone-text)' : (info.done ? 'var(--done-text)' : 'var(--text-secondary)');
+
+  if (info.done) {
+    $('installUpdateBtn').disabled = false;
+    $('checkUpdatesBtn').disabled = false;
+    if (info.error) progWrap.classList.add('hidden');
+  }
+};
 
 /* ==================== WHATSAPP REPLY HELPER ==================== */
 
@@ -509,7 +537,7 @@ function renderCompactEQCard(eq) {
         <div class="eq-row-bar">
           ${
             hasValidPnr
-              ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}" ${batchRunning ? 'disabled' : ''}>${isChecking ? '⏳ Checking…' : '🔍 Check Status'}</button>`
+              ? `<button class="act-btn check" data-check-pnr="${esc(eq.id)}">${isChecking ? '⏳ Checking…' : '🔍 Check Status'}</button>`
               : ''
           }
           <button class="act-btn done" data-resolve-eq="${esc(eq.id)}" data-new-status="done">✓ Done</button>
@@ -623,9 +651,6 @@ function renderHome() {
   const totalRec = state.eqs.length;
   const totalDone = state.eqs.filter((e) => e.status === 'done' || e.status === 'partial').length;
   const totalPending = state.eqs.filter((e) => e.status === 'recommended').length;
-  const pendingWithPnr = state.eqs.filter(
-    (e) => e.status === 'recommended' && (e.pnr || '').replace(/\D/g, '').length === 10
-  ).length;
 
   $('statStrip').innerHTML = `
     <button class="stat-cell" data-jump="pending">
@@ -646,10 +671,12 @@ function renderHome() {
     </button>
   `;
 
-  $('checkAllPendingBtn').disabled = batchRunning || pendingWithPnr === 0;
-  $('checkAllPendingBtn').innerHTML = pendingWithPnr
-    ? `<span>🔄 Check All (${pendingWithPnr})</span>`
-    : `<span>🔄 Check All</span>`;
+  const hintEl = $('pendingHeaderHint');
+  if (hintEl) {
+    hintEl.textContent = homeMode === 'pending'
+      ? (totalPending ? `${totalPending} awaiting chart` : 'All clear')
+      : `${totalRec} total`;
+  }
 
   document.querySelectorAll('#homeViewToggle .seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.homeMode === homeMode);
@@ -1423,6 +1450,10 @@ function refreshSettingsUI() {
     : 'No PIN set. Add a 4-digit PIN to keep your EQ & contact list private.';
   $('removePinBtn').classList.toggle('hidden', !hasPin);
   $('newPinInput').value = '';
+
+  const ver = getInstalledVersion();
+  const modeLabel = isNativeAndroid() ? 'Android App' : 'Web PWA';
+  $('appVersionLabel').textContent = `RailEQ ${modeLabel} · v${ver.versionName} (Build ${ver.versionCode})`;
 }
 
 async function handleLoadSampleData() {
@@ -1490,20 +1521,12 @@ function bindEvents() {
     setTimeout(() => $('peopleSearch').focus(), 80);
   });
 
-  // Home view toggle & Check All
+  // Home view toggle
   $('homeViewToggle').addEventListener('click', (e) => {
     const btn = e.target.closest('.seg-btn');
     if (!btn) return;
     homeMode = btn.dataset.homeMode;
     renderHome();
-  });
-  $('checkAllPendingBtn').addEventListener('click', checkAllPendingStatuses);
-  $('stopBatchBtn').addEventListener('click', () => {
-    batchAbort = true;
-    if (isNativeAndroid() && typeof window.RailEQNative.cancelPnrCheck === 'function') {
-      window.RailEQNative.cancelPnrCheck();
-    }
-    showToast('Stopping status check…');
   });
 
   // Stat strip shortcuts
@@ -1782,6 +1805,8 @@ function bindEvents() {
   });
 
   $('loadSampleBtn').addEventListener('click', handleLoadSampleData);
+  $('checkUpdatesBtn').addEventListener('click', checkForAppUpdates);
+  $('installUpdateBtn').addEventListener('click', startInstallUpdate);
   $('wipeAllBtn').addEventListener('click', async () => {
     if (!confirm('Wipe ALL EQ records and contacts from this device?')) return;
     const theme = state.settings.theme;

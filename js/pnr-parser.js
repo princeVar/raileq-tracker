@@ -15,7 +15,8 @@ const MARKETING_LINE_REGEX =
 
 export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses = []) {
   const text = String(rawText || '').replace(/\r/g, '\n');
-  const compact = text.replace(/[ \t]+/g, ' ');
+  // Normalize IndianRail spaced slash formatting like "CNF  /B2  /34  /   LB" -> "CNF/B2/34/LB"
+  const compact = text.replace(/[ \t]+/g, ' ').replace(/\s*\/\s*/g, '/');
 
   if (!compact.trim() && (!Array.isArray(domCurrentStatuses) || domCurrentStatuses.length === 0)) {
     return { recognized: false, reason: 'empty' };
@@ -23,7 +24,7 @@ export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses =
 
   // Detect invalid / flushed / not found PNR
   if (
-    /\b(?:flushed\s*pnr|invalid\s*pnr|pnr\s*(?:number\s*)?(?:not\s*found|does\s*not\s*exist|expired)|no\s*record\s*found)\b/i.test(
+    /\b(?:flushed\s*pnr|invalid\s*pnr|pnr\s*(?:number\s*)?(?:not\s*found|does\s*not\s*exist|expired|not\s*yet\s*generated)|no\s*record\s*found)\b/i.test(
       compact
     )
   ) {
@@ -51,13 +52,13 @@ export function parsePnrPageText(rawText, expectedPnr = '', domCurrentStatuses =
   // Priority 1: Structured DOM extraction of ONLY the "Current Status" column/fields
   if (Array.isArray(domCurrentStatuses) && domCurrentStatuses.length > 0) {
     for (const rawItem of domCurrentStatuses) {
-      const cleaned = String(rawItem || '').trim();
+      const cleaned = String(rawItem || '').replace(/\s+/g, ' ').replace(/\s*\/\s*/g, '/').trim();
       if (!cleaned) continue;
       const match = cleaned.match(STATUS_TOKEN_REGEX);
       if (match && match.length > 0) {
         passengers.push(classifyStatusToken(match[0], cleaned));
       } else {
-        // ConfirmTkt sometimes renders confirmed cells purely as coach/berth ("B2, 34, LB")
+        // Handle confirmed cells rendered purely as coach/berth ("B2, 34, LB" or "B2/34/LB")
         const berthOnly = cleaned.match(BERTH_ONLY_REGEX);
         if (berthOnly) {
           const berth = formatBerth(berthOnly[1], berthOnly[2], berthOnly[3]);

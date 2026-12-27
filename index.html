@@ -92,25 +92,13 @@
         <!-- Slim Single-Row Summary Strip -->
         <div class="stat-strip" id="statStrip"></div>
 
-        <!-- Pending Action Header with Check All Status -->
+        <!-- Pending / All Dates View Switch -->
         <div class="agenda-toolbar" id="agendaToolbar">
           <div class="segmented" id="homeViewToggle">
             <button class="seg-btn active" data-home-mode="pending">Pending</button>
             <button class="seg-btn" data-home-mode="all_dates">All Dates</button>
           </div>
-          <button class="check-all-btn" id="checkAllPendingBtn">
-            <span>🔄 Check All Status</span>
-          </button>
-        </div>
-
-        <!-- Live Batch PNR Check Progress Bar -->
-        <div id="batchCheckBar" class="batch-bar hidden">
-          <div class="batch-bar-top">
-            <strong id="batchProgressText">Checking PNRs…</strong>
-            <button type="button" id="stopBatchBtn" class="batch-stop-btn">Stop</button>
-          </div>
-          <div class="batch-track"><div id="batchProgressFill" class="batch-fill"></div></div>
-          <div id="batchSubText" class="batch-sub"></div>
+          <span id="pendingHeaderHint" class="muted" style="font-size:12px;font-weight:600;"></span>
         </div>
 
         <!-- Datewise Grouped Agenda -->
@@ -557,6 +545,19 @@
             <button type="button" class="secondary-btn" id="setPinBtn">Set PIN</button>
             <button type="button" class="danger-btn hidden" id="removePinBtn">Remove</button>
           </form>
+        </div>
+
+        <div class="settings-group">
+          <h4>App Version &amp; Updates</h4>
+          <p class="muted" id="appVersionLabel" style="margin-top:0;">RailEQ v2.3.0</p>
+          <p class="muted hidden" id="updateStatusText" style="margin:0 0 9px;font-weight:600;"></p>
+          <div id="updateProgressWrap" class="batch-track hidden" style="margin-bottom:10px;">
+            <div id="updateProgressFill" class="batch-fill"></div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="secondary-btn" id="checkUpdatesBtn">🔄 Check for Updates</button>
+            <button type="button" class="primary-btn hidden" id="installUpdateBtn">⬇ Download &amp; Install</button>
+          </div>
         </div>
 
         <div class="settings-group">

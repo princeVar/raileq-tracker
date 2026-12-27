@@ -71,7 +71,7 @@ jobs:
         run: |
           TAG="latest-apk"
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          NOTES="Direct Android APK build (Commit ${SHORT_SHA}). Includes datewise Pending agenda, in-app ConfirmTkt PNR status checker (single + Check All), WhatsApp Share-to-RailEQ, 4-digit PIN lock, and Excel (.xlsx) / JSON backups."
+          NOTES="Direct Android APK build (Commit ${SHORT_SHA}). Includes datewise Pending agenda, official indianrail.gov.in PNR enquiry (auto-fills PNR, waits for CAPTCHA, reads Current Status), built-in Check for Updates installer, WhatsApp Share-to-RailEQ, 4-digit PIN lock, and Excel (.xlsx) / JSON backups."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" RailEQ.apk --clobber
             gh release edit "$TAG" --title "RailEQ Android App (Latest)" --notes "$NOTES"

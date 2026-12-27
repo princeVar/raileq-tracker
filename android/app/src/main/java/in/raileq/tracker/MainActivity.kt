@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -25,6 +26,9 @@ import androidx.core.content.FileProvider
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 class MainActivity : AppCompatActivity() {
 
@@ -35,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var backgroundedAtMs: Long = 0L
     private var suppressNextRelock = false
+    private var pendingApkToInstall: File? = null
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -138,13 +143,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // If returning after granting "Install unknown apps" permission, resume APK install immediately
+        val apkPending = pendingApkToInstall
+        if (apkPending != null && apkPending.exists()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                pendingApkToInstall = null
+                launchApkInstaller(apkPending)
+            }
+        }
+
         if (pageReady && backgroundedAtMs > 0L) {
             val awayMs = SystemClock.elapsedRealtime() - backgroundedAtMs
             backgroundedAtMs = 0L
             if (suppressNextRelock) {
                 suppressNextRelock = false
             } else if (awayMs >= 10_000L) {
-                // Re-lock PIN after switching away to another app for >= 10 seconds
                 webView.post {
                     webView.evaluateJavascript("window.onNativeAppResumed && window.onNativeAppResumed();", null)
                 }
@@ -196,13 +209,124 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun postUpdateProgress(percent: Int, message: String, done: Boolean = false, error: Boolean = false) {
+        val payload = JSONObject().apply {
+            put("percent", percent)
+            put("message", message)
+            put("done", done)
+            put("error", error)
+        }
+        val quoted = JSONObject.quote(payload.toString())
+        webView.post {
+            webView.evaluateJavascript("window.onNativeUpdateProgress && window.onNativeUpdateProgress($quoted);", null)
+        }
+    }
+
+    private fun downloadAndInstallApk(apkUrl: String, versionName: String) {
+        Thread {
+            try {
+                postUpdateProgress(5, "Connecting to GitHub…")
+                var currentUrl = apkUrl
+                var conn: HttpURLConnection? = null
+                var hops = 0
+                while (hops < 6) {
+                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 15_000
+                        readTimeout = 30_000
+                        setRequestProperty("User-Agent", "RailEQ-Android/$versionName")
+                    }
+                    val code = c.responseCode
+                    if (code in 300..399) {
+                        val loc = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (loc.isNullOrBlank()) throw Exception("Redirect missing Location")
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                        hops++
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        c.disconnect()
+                        throw Exception("HTTP $code downloading update")
+                    }
+                    conn = c
+                    break
+                }
+
+                val activeConn = conn ?: throw Exception("Too many redirects")
+                val totalLen = activeConn.contentLengthLong
+                val exportDir = File(cacheDir, "exports").apply { mkdirs() }
+                val outFile = File(exportDir, "RailEQ-update.apk")
+
+                activeConn.inputStream.use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        var downloaded = 0L
+                        var lastPct = -1
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            if (totalLen > 0) {
+                                val pct = ((downloaded * 100) / totalLen).toInt().coerceIn(5, 99)
+                                if (pct != lastPct && (pct % 4 == 0 || pct >= 98)) {
+                                    lastPct = pct
+                                    postUpdateProgress(pct, "Downloading RailEQ v$versionName… $pct%")
+                                }
+                            }
+                        }
+                    }
+                }
+                activeConn.disconnect()
+
+                postUpdateProgress(100, "Download complete — opening installer…", done = true)
+                runOnUiThread {
+                    launchApkInstaller(outFile)
+                }
+            } catch (e: Exception) {
+                postUpdateProgress(0, "Update failed: ${e.message}", done = true, error = true)
+            }
+        }.start()
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                pendingApkToInstall = apkFile
+                suppressNextRelock = true
+                Toast.makeText(
+                    this,
+                    "Enable 'Allow from this source' for RailEQ to install the update",
+                    Toast.LENGTH_LONG
+                ).show()
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(permIntent)
+                return
+            }
+
+            val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            suppressNextRelock = true
+            startActivity(installIntent)
+        } catch (e: Exception) {
+            suppressNextRelock = false
+            Toast.makeText(this, "Could not launch installer: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun saveAndShareFile(filename: String, mimeType: String, base64Data: String) {
         try {
             val bytes = Base64.decode(base64Data, Base64.DEFAULT)
             var savedToDownloads = false
 
-            // 1. Best-effort save to public Downloads folder (Android 10+ MediaStore needs no permission;
-            //    Android 7-9 wrapped safely so missing legacy storage permission never blocks Share Sheet)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
@@ -225,7 +349,6 @@ class MainActivity : AppCompatActivity() {
                 savedToDownloads = false
             }
 
-            // 2. Always open native Android Share sheet via FileProvider (works on all Android versions)
             val exportDir = File(cacheDir, "exports").apply { mkdirs() }
             val tempFile = File(exportDir, filename)
             tempFile.writeBytes(bytes)
@@ -251,14 +374,40 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
+        fun getAppVersion(): String {
+            return try {
+                val pInfo = packageManager.getPackageInfo(packageName, 0)
+                val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pInfo.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    pInfo.versionCode.toLong()
+                }
+                JSONObject().apply {
+                    put("versionCode", code)
+                    put("versionName", pInfo.versionName ?: "2.3.0")
+                }.toString()
+            } catch (_: Exception) {
+                JSONObject().apply {
+                    put("versionCode", 5)
+                    put("versionName", "2.3.0")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadAndInstallUpdate(apkUrl: String, versionName: String) {
+            downloadAndInstallApk(apkUrl, versionName)
+        }
+
+        @JavascriptInterface
         fun checkPnr(pnr: String, eqId: String, mode: String) {
             runOnUiThread {
                 activePnrDialog?.dismissQuietly()
                 val dlg = PnrCheckerDialog(
                     context = this@MainActivity,
                     pnr = pnr,
-                    eqId = eqId,
-                    autoClose = (mode == "auto")
+                    eqId = eqId
                 ) { resultJson ->
                     val encoded = JSONObject.quote(resultJson.toString())
                     webView.post {
