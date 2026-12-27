@@ -12,7 +12,7 @@ import { parseWhatsAppEQ } from './parser.js';
 import { parsePnrPageText } from './pnr-parser.js';
 import { buildCsvString, buildEQWorkbookBytes } from './xlsx-export.js';
 
-const APP_VERSION = { versionCode: 7, versionName: '2.4.1' };
+const APP_VERSION = { versionCode: 8, versionName: '2.4.2' };
 const VERSION_CHECK_URL = 'https://princevar.github.io/raileq-tracker/version.json';
 const INDIANRAIL_PNR_URL = 'https://www.indianrail.gov.in/enquiry/PNR/PnrEnquiry.html';
 

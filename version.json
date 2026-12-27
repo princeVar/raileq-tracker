@@ -1,7 +1,7 @@
 {
-  "versionCode": 7,
-  "versionName": "2.4.1",
+  "versionCode": 8,
+  "versionName": "2.4.2",
   "apkUrl": "https://princevar.github.io/raileq-tracker/RailEQ.apk",
   "fallbackApkUrl": "https://github.com/princeVar/raileq-tracker/releases/latest/download/RailEQ.apk",
-  "notes": "Fast CDN in-app APK updates (fixes github.com timeout on Indian mobile networks), plus Duplicate PNR Alert and Notified checkmark tracker."
+  "notes": "Fixed IndianRail WebView loading, exact #psgnDetailsTable selector, visible error details, plus 1-tap Retry, ConfirmTkt switch, and Open in Browser bar."
 }

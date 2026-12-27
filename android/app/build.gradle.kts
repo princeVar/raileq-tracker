@@ -13,8 +13,8 @@ android {
         applicationId = "in.raileq.tracker"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.4.1"
+        versionCode = 8
+        versionName = "2.4.2"
     }
 
     val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
